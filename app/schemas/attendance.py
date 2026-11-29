@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import Optional, List, Dict, Any, Union
 from enum import Enum
 from datetime import datetime
@@ -25,11 +25,16 @@ class ParticipantAttendanceItem(BaseModel):
     registration_id: str
     registration_reference: str
     user_email: str
+    email: Optional[str] = None
     user_name: str
+    name: Optional[str] = None
     full_name: Optional[str] = None
-    user_phone: Optional[str] = None
+    user_phone: Optional[str] = ""
+    phone: Optional[str] = ""
+    phone_number: Optional[str] = ""
     profile_photo: Optional[str] = None
     category: Optional[str] = "General"
+    division: Optional[str] = "General"
     stage_order: int = 0
     stage_status: str = "NOT_STARTED"
     is_current_performer: bool = False
@@ -40,6 +45,18 @@ class ParticipantAttendanceItem(BaseModel):
     is_verified: bool = False
     submission_id: Optional[str] = None
     registered_at: Optional[Any] = None
+
+    @field_validator(
+        "registration_reference", "user_email", "email", "user_name",
+        "name", "full_name", "user_phone", "phone", "phone_number",
+        "category", "division",
+        mode="before"
+    )
+    @classmethod
+    def coerce_to_str(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return ""
+        return str(v)
 
 
 class CompetitionAttendanceDashboardResponse(BaseModel):
@@ -52,6 +69,7 @@ class CompetitionAttendanceDashboardResponse(BaseModel):
     absent_count: int
     final_present_list: List[ParticipantAttendanceItem]
     all_participants: List[ParticipantAttendanceItem]
+    participants: Optional[List[ParticipantAttendanceItem]] = None
 
 
 class EventAttendanceDashboardResponse(BaseModel):

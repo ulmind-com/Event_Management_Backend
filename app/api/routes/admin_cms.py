@@ -1991,6 +1991,10 @@ async def _fetch_admin_bookings(
         b_cash_status = "COLLECTED" if b_cash_done else (b.get("cash_status") or ("PENDING" if is_cash_b else None))
         b_cash_display = "Cash Collect Done" if b_cash_done else ("Cash Pending" if is_cash_b else None)
 
+        b_u_email = str(b.get("user_email") or "")
+        b_u_name = str(usr.get("name") or usr.get("full_name") or b.get("user_name") or "Attendee")
+        b_u_phone = str(usr.get("phone_number") or usr.get("phone") or b.get("user_phone") or "")
+
         bookings_res.append({
             "_id": b_id,
             "booking_id": b_id,
@@ -2000,9 +2004,14 @@ async def _fetch_admin_bookings(
             "event_date": ev.get("date"),
             "ticket_id": str(b.get("ticket_id", "")),
             "ticket_type": tk.get("type") or b.get("ticket_type") or "General",
-            "user_email": b.get("user_email", ""),
-            "user_name": usr.get("name") or usr.get("full_name") or b.get("user_name") or "Attendee",
-            "user_phone": usr.get("phone_number") or usr.get("phone") or b.get("user_phone") or "",
+            "user_email": b_u_email,
+            "email": b_u_email,
+            "user_name": b_u_name,
+            "name": b_u_name,
+            "full_name": b_u_name,
+            "user_phone": b_u_phone,
+            "phone": b_u_phone,
+            "phone_number": b_u_phone,
             "quantity": int(b.get("quantity", 1)),
             "unit_price": float(b.get("unit_price", 0.0)),
             "total_amount": float(b.get("total_amount", 0.0)),
@@ -2075,6 +2084,10 @@ async def _fetch_admin_bookings(
             dr_cash_by = dr.get("cash_collected_by") or dr.get("approved_by") or dr_checked_by
             dr_cash_at = dr.get("cash_collected_at") or dr.get("approved_at") or dr.get("paid_at") or dr_check_time
 
+            dr_u_email = str(dr.get("email") or dr.get("participant_email", "") or "")
+            dr_u_name = str(dr.get("participant_name") or dr_user.get("name") or dr_user.get("full_name") or "Participant")
+            dr_u_phone = str(dr_user.get("phone_number") or dr_user.get("phone") or "")
+
             bookings_res.append({
                 "_id": dr_id,
                 "booking_id": dr_id,
@@ -2084,9 +2097,14 @@ async def _fetch_admin_bookings(
                 "event_date": events_map.get(str(event_id), {}).get("date"),
                 "ticket_id": "",
                 "ticket_type": "Event Registration",
-                "user_email": dr.get("email") or dr.get("participant_email", ""),
-                "user_name": dr.get("participant_name") or dr_user.get("name") or dr_user.get("full_name") or "Participant",
-                "user_phone": dr_user.get("phone_number") or dr_user.get("phone") or "",
+                "user_email": dr_u_email,
+                "email": dr_u_email,
+                "user_name": dr_u_name,
+                "name": dr_u_name,
+                "full_name": dr_u_name,
+                "user_phone": dr_u_phone,
+                "phone": dr_u_phone,
+                "phone_number": dr_u_phone,
                 "quantity": 1,
                 "unit_price": float(dr.get("payable_amount", 0.0)),
                 "total_amount": float(dr.get("payable_amount", 0.0)),

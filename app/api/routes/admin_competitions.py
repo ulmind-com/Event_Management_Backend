@@ -1233,20 +1233,20 @@ async def export_participants_pdf(comp_id: str, admin: dict = Depends(get_curren
             )
             v_tag = " [VERIFIED]" if is_v else ""
             participants_data.append({
-                "name": (user.get("name") or user.get("full_name") or "Participant") + v_tag,
-                "email": user.get("email", ""),
-                "phone": user.get("phone_number") or user.get("phone") or "N/A",
-                "status": sub.get("status", ""),
+                "name": str((user.get("name") or user.get("full_name") or "Participant") + v_tag),
+                "email": str(user.get("email", "")),
+                "phone": str(user.get("phone_number") or user.get("phone") or "N/A"),
+                "status": str(sub.get("status", "")),
                 "is_verified": is_v,
                 "verified_badge": is_v,
                 "verified_tick": is_v
             })
         else:
             participants_data.append({
-                "name": sub.get("participant_name") or sub.get("name") or sub.get("user_email") or "Participant",
-                "email": sub.get("user_email", ""),
-                "phone": sub.get("phone_number") or sub.get("phone") or "N/A",
-                "status": sub.get("status", ""),
+                "name": str(sub.get("participant_name") or sub.get("name") or sub.get("user_email") or "Participant"),
+                "email": str(sub.get("user_email", "")),
+                "phone": str(sub.get("phone_number") or sub.get("phone") or "N/A"),
+                "status": str(sub.get("status", "")),
                 "is_verified": False,
                 "verified_badge": False,
                 "verified_tick": False
@@ -1607,32 +1607,126 @@ async def list_competition_participants(
             else:
                 query["$or"] = free_q
 
-    if search:
-        s_reg = {"$regex": re.escape(search), "$options": "i"}
-        search_or = [
-            {"user_email": s_reg},
-            {"registration_reference": s_reg},
-            {"user_name": s_reg},
-        ]
-        if "$or" in query:
-            query["$and"] = [{"$or": query.pop("$or")}, {"$or": search_or}]
-        else:
-            query["$or"] = search_or
+    has_comp_regs = await competition_registration_collection.count_documents({"competition_id": {"$in": comp_match}})
+    target_coll = competition_registration_collection if has_comp_regs > 0 else registration_collection
 
-    total = await competition_registration_collection.count_documents(query)
-    raw_regs = await competition_registration_collection.find(query).sort("registered_at", -1).skip(skip).limit(limit).to_list(length=limit)
-
-    if total == 0:
-        legacy_query: Dict[str, Any] = {
+    if target_coll == registration_collection:
+        query = {
             "$or": [
                 {"activity_id": {"$in": comp_match}},
                 {"competition_id": {"$in": comp_match}}
             ]
         }
-        legacy_regs = await registration_collection.find(legacy_query).sort("created_at", -1).skip(skip).limit(limit).to_list(length=limit)
-        if legacy_regs:
-            raw_regs = legacy_regs
-            total = len(legacy_regs)
+        if status and status != "ALL":
+            query["status"] = status
+        if payment_status and payment_status != "ALL":
+            query["payment_status"] = payment_status
+        if category and category.strip() and category.upper() != "ALL":
+            query["category"] = category.strip()
+
+    if search and search.strip():
+        s_val = search.strip()
+        s_reg = {"$regex": re.escape(s_val), "$options": "i"}
+        search_or: List[Dict[str, Any]] = [
+            {"user_email": s_reg},
+            {"email": s_reg},
+            {"registration_reference": s_reg},
+            {"user_name": s_reg},
+            {"name": s_reg},
+            {"full_name": s_reg},
+            {"participant_name": s_reg},
+            {"user_phone": s_reg},
+            {"phone": s_reg},
+            {"phone_number": s_reg},
+            {
+                "$expr": {
+                    "$regexMatch": {
+                        "input": {"$toString": {"$ifNull": ["$user_phone", ""]}},
+                        "regex": re.escape(s_val),
+                        "options": "i"
+                    }
+                }
+            },
+            {
+                "$expr": {
+                    "$regexMatch": {
+                        "input": {"$toString": {"$ifNull": ["$phone", ""]}},
+                        "regex": re.escape(s_val),
+                        "options": "i"
+                    }
+                }
+            },
+            {
+                "$expr": {
+                    "$regexMatch": {
+                        "input": {"$toString": {"$ifNull": ["$phone_number", ""]}},
+                        "regex": re.escape(s_val),
+                        "options": "i"
+                    }
+                }
+            },
+        ]
+        if s_val.isdigit():
+            try:
+                num_v = int(s_val)
+                search_or.extend([
+                    {"user_phone": num_v},
+                    {"phone": num_v},
+                    {"phone_number": num_v},
+                ])
+            except Exception:
+                pass
+
+        user_search_or: List[Dict[str, Any]] = [
+            {"email": s_reg},
+            {"name": s_reg},
+            {"full_name": s_reg},
+            {"phone_number": s_reg},
+            {"phone": s_reg},
+            {
+                "$expr": {
+                    "$regexMatch": {
+                        "input": {"$toString": {"$ifNull": ["$phone_number", ""]}},
+                        "regex": re.escape(s_val),
+                        "options": "i"
+                    }
+                }
+            },
+            {
+                "$expr": {
+                    "$regexMatch": {
+                        "input": {"$toString": {"$ifNull": ["$phone", ""]}},
+                        "regex": re.escape(s_val),
+                        "options": "i"
+                    }
+                }
+            },
+        ]
+        if s_val.isdigit():
+            try:
+                num_v = int(s_val)
+                user_search_or.extend([
+                    {"phone_number": num_v},
+                    {"phone": num_v},
+                ])
+            except Exception:
+                pass
+
+        matched_users = await user_collection.find({"$or": user_search_or}, {"email": 1}).to_list(length=200)
+
+        matched_emails = [u["email"] for u in matched_users if u.get("email")]
+        if matched_emails:
+            search_or.append({"user_email": {"$in": matched_emails}})
+            search_or.append({"email": {"$in": matched_emails}})
+
+        if "$or" in query:
+            query["$and"] = [{"$or": query.pop("$or")}, {"$or": search_or}]
+        else:
+            query["$or"] = search_or
+
+    sort_field = "registered_at" if target_coll == competition_registration_collection else "created_at"
+    total = await target_coll.count_documents(query)
+    raw_regs = await target_coll.find(query).sort(sort_field, -1).skip(skip).limit(limit).to_list(length=limit)
 
     emails = list({(r.get("user_email") or r.get("email") or "").strip() for r in raw_regs if (r.get("user_email") or r.get("email"))})
 
@@ -1761,54 +1855,67 @@ async def list_competition_participants(
             or usr.get("kyc_status") == "VERIFIED"
         )
 
+        p_name = str(usr.get("full_name") or usr.get("name") or r.get("user_name") or r.get("participant_name") or r.get("name") or "Participant")
+        p_phone = str(usr.get("phone_number") or usr.get("phone") or r.get("user_phone") or r.get("phone") or "")
+        p_ref = str(r.get("registration_reference") or f"CRG-{r_id[:8]}")
+        p_email = str(email or "")
+        p_category = str(r.get("category") or comp.get("category") or "General")
+
         participants_res.append({
             "_id": r_id,
             "registration_id": r_id,
-            "registration_reference": r.get("registration_reference", f"CRG-{r_id[:8]}"),
+            "registration_reference": p_ref,
             "competition_id": str(comp_id),
-            "user_id": str(usr.get("_id")) if usr.get("_id") else (r.get("user_id") or ""),
-            "user_email": email,
-            "user_name": usr.get("full_name") or usr.get("name") or r.get("user_name") or "Participant",
-            "user_phone": usr.get("phone_number") or usr.get("phone") or r.get("user_phone") or "",
-            "date_of_birth": usr.get("date_of_birth") or usr.get("dob") or r.get("date_of_birth") or "",
+            "user_id": str(usr.get("_id")) if usr.get("_id") else str(r.get("user_id") or ""),
+            "user_email": p_email,
+            "email": p_email,
+            "user_name": p_name,
+            "name": p_name,
+            "full_name": p_name,
+            "user_phone": p_phone,
+            "phone": p_phone,
+            "phone_number": p_phone,
+            "date_of_birth": str(usr.get("date_of_birth") or usr.get("dob") or r.get("date_of_birth") or ""),
             "age": usr.get("age") or r.get("age"),
-            "address": usr.get("address") or usr.get("full_address") or r.get("address") or "",
-            "parent_phone_number": usr.get("parent_phone_number") or usr.get("parent_phone") or usr.get("emergency_contact") or r.get("parent_phone_number") or "",
-            "profile_photo": usr.get("profile_photo") or usr.get("avatar") or r.get("profile_photo") or "",
-            "govt_id_number": usr.get("govt_id_number") or r.get("govt_id_number") or "",
-            "govt_id_type": usr.get("govt_id_type") or r.get("govt_id_type") or "AADHAAR",
-            "govt_id_url": usr.get("govt_id_url") or usr.get("govt_id_doc") or r.get("govt_id_url") or "",
+            "address": str(usr.get("address") or usr.get("full_address") or r.get("address") or ""),
+            "parent_phone_number": str(usr.get("parent_phone_number") or usr.get("parent_phone") or usr.get("emergency_contact") or r.get("parent_phone_number") or ""),
+            "profile_photo": str(usr.get("profile_photo") or usr.get("avatar") or r.get("profile_photo") or ""),
+            "avatar": str(usr.get("profile_photo") or usr.get("avatar") or r.get("profile_photo") or ""),
+            "govt_id_number": str(usr.get("govt_id_number") or r.get("govt_id_number") or ""),
+            "govt_id_type": str(usr.get("govt_id_type") or r.get("govt_id_type") or "AADHAAR"),
+            "govt_id_url": str(usr.get("govt_id_url") or usr.get("govt_id_doc") or r.get("govt_id_url") or ""),
             "is_verified": is_user_verified,
             "is_id_verified": is_user_verified,
             "is_govt_id_verified": is_user_verified,
             "verified_badge": is_user_verified,
             "verified_tick": is_user_verified,
-            "verification_status": "VERIFIED" if is_user_verified else usr.get("verification_status", "NOT_VERIFIED"),
+            "verification_status": "VERIFIED" if is_user_verified else str(usr.get("verification_status", "NOT_VERIFIED")),
             "verification_details": usr.get("verification_details"),
             "verified_at": (
                 usr.get("verified_at").isoformat()
                 if isinstance(usr.get("verified_at"), datetime)
-                else usr.get("verified_at")
+                else (str(usr.get("verified_at")) if usr.get("verified_at") else None)
             ),
-            "status": r.get("status", "CONFIRMED"),
-            "payment_status": p_status,
-            "payment_method": method,
+            "status": str(r.get("status", "CONFIRMED")),
+            "payment_status": str(p_status),
+            "payment_method": str(method),
             "cash_payment": is_cash,
-            "cash_status": c_status,
-            "cash_collected_at": r.get("cash_collected_at"),
-            "cash_collected_by": r.get("cash_collected_by"),
+            "cash_status": str(c_status),
+            "cash_collected_at": str(r.get("cash_collected_at")) if r.get("cash_collected_at") else None,
+            "cash_collected_by": str(r.get("cash_collected_by")) if r.get("cash_collected_by") else None,
             "fee": fee_val,
-            "category": r.get("category") or comp.get("category") or "General",
+            "category": p_category,
+            "division": p_category,
             "registered_at": r.get("registered_at"),
             "rules_accepted": bool(r.get("rules_accepted", True)),
             "submission": sub,
-            "stage_status": reg_stage_status,
+            "stage_status": str(reg_stage_status),
             "is_current_performer": is_on_stage,
-            "stage_order": r.get("stage_order", 0),
+            "stage_order": int(r.get("stage_order", 0) or 0),
             "is_present": bool(r.get("is_present", False) or r.get("attendance_status") == "PRESENT"),
-            "attendance_status": r.get("attendance_status", "PRESENT" if r.get("is_present") else "ABSENT"),
+            "attendance_status": str(r.get("attendance_status", "PRESENT" if r.get("is_present") else "ABSENT")),
             "attended_at": r.get("attended_at"),
-            "attended_by": r.get("attended_by"),
+            "attended_by": str(r.get("attended_by")) if r.get("attended_by") else None,
         })
 
     all_comp_categories = [c.get("name") for c in comp.get("categories", []) if isinstance(c, dict) and c.get("name")]
@@ -2172,22 +2279,23 @@ async def get_competition_attendance(comp_id: str, admin: dict = Depends(get_cur
 
     for idx, r in enumerate(regs):
         r_id = str(r["_id"])
-        em = (r.get("user_email") or r.get("email") or "").strip().lower()
+        em = str((r.get("user_email") or r.get("email") or "").strip().lower())
         usr = user_map.get(em, {})
 
-        name = (
+        name = str(
             r.get("user_name")
             or usr.get("full_name")
             or usr.get("name")
             or r.get("participant_name")
             or (em.split("@")[0].title() if em else f"Participant #{idx+1}")
         )
-        phone = usr.get("phone_number") or usr.get("phone") or r.get("user_phone") or ""
-        photo = usr.get("profile_photo") or usr.get("avatar") or r.get("profile_photo") or ""
-        reg_ref = r.get("registration_reference") or f"CRG-{r_id[:8]}"
+        phone = str(usr.get("phone_number") or usr.get("phone") or r.get("user_phone") or "")
+        photo = str(usr.get("profile_photo") or usr.get("avatar") or r.get("profile_photo") or "")
+        reg_ref = str(r.get("registration_reference") or f"CRG-{r_id[:8]}")
+        p_cat = str(r.get("category") or comp.get("category") or "General")
 
         is_p = bool(r.get("is_present", False) or r.get("attendance_status") == "PRESENT")
-        att_stat = r.get("attendance_status", "PRESENT" if is_p else "ABSENT")
+        att_stat = str(r.get("attendance_status", "PRESENT" if is_p else "ABSENT"))
 
         is_user_verified = bool(
             usr.get("is_verified")
@@ -2202,18 +2310,23 @@ async def get_competition_attendance(comp_id: str, admin: dict = Depends(get_cur
             registration_id=r_id,
             registration_reference=reg_ref,
             user_email=em,
+            email=em,
             user_name=name,
+            name=name,
             full_name=name,
             user_phone=phone,
+            phone=phone,
+            phone_number=phone,
             profile_photo=photo,
-            category=r.get("category") or comp.get("category") or "General",
-            stage_order=r.get("stage_order", idx + 1),
-            stage_status=r.get("stage_status", "NOT_STARTED"),
+            category=p_cat,
+            division=p_cat,
+            stage_order=int(r.get("stage_order", idx + 1) or idx + 1),
+            stage_status=str(r.get("stage_status", "NOT_STARTED")),
             is_current_performer=bool(r.get("is_current_performer")),
             is_present=is_p,
             attendance_status=att_stat,
             attended_at=r.get("attended_at"),
-            attended_by=r.get("attended_by"),
+            attended_by=str(r.get("attended_by")) if r.get("attended_by") else None,
             is_verified=is_user_verified,
             submission_id=str(r.get("submission_id")) if r.get("submission_id") else None,
             registered_at=r.get("registered_at") or r.get("created_at")
@@ -2260,7 +2373,8 @@ async def get_competition_attendance(comp_id: str, admin: dict = Depends(get_cur
         present_count=present_count,
         absent_count=absent_count,
         final_present_list=final_present,
-        all_participants=all_items
+        all_participants=all_items,
+        participants=all_items
     )
 
 

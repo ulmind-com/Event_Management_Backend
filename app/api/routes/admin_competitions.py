@@ -6,12 +6,20 @@ import json
 from bson import ObjectId
 from app.core.admin_auth import get_current_admin
 from app.core.database import (
+    db,
     competition_collection, 
     competition_registration_collection,
     competition_submission_collection,
+    submission_review_collection,
     judge_score_collection,
+    draft_score_collection,
+    judge_feedback_collection,
+    coi_skip_collection,
     audience_vote_collection,
     leaderboard_result_collection,
+    judging_session_collection,
+    competition_stage_collection,
+    certificate_collection,
     user_collection,
     registration_collection,
 )
@@ -2847,5 +2855,243 @@ async def get_round_contestants(
         round_number=round_number,
         category=category
     )
+
+
+class CompetitionResetReq(BaseModel):
+    clear_registrations: bool = True
+
+
+async def _resolve_competition_or_404(comp_id: str) -> tuple[dict, str, list]:
+    """Load competition by ObjectId or string ID and return all matching ID variants."""
+    comp = None
+    if ObjectId.is_valid(comp_id):
+        comp = await competition_collection.find_one({"_id": ObjectId(comp_id)})
+    if not comp:
+        comp = await competition_collection.find_one({"$or": [{"_id": str(comp_id)}, {"id": str(comp_id)}]})
+    if not comp:
+        raise HTTPException(status_code=404, detail="Competition not found")
+
+    comp_id_str = str(comp.get("_id") or comp_id)
+    raw_variants = [str(comp_id), comp_id_str]
+    if ObjectId.is_valid(comp_id):
+        raw_variants.append(ObjectId(comp_id))
+    if comp.get("_id"):
+        raw_variants.append(comp["_id"])
+    comp_match = list({f"{type(x).__name__}:{x}": x for x in raw_variants}.values())
+    return comp, comp_id_str, comp_match
+
+
+@router.delete("/{comp_id}/participants/{reg_id}")
+async def remove_competition_participant(
+    comp_id: str,
+    reg_id: str,
+    admin: dict = Depends(get_current_admin),
+):
+    """
+    Removes a single participant registration and all of their associated competition data
+    (submissions, judge scores, draft scores, feedback, audience votes, leaderboard rows, certificates)
+    and recalculates the competition participant count.
+    """
+    comp, comp_id_str, comp_match = await _resolve_competition_or_404(comp_id)
+
+    reg_id_variants: list[Any] = [str(reg_id)]
+    if ObjectId.is_valid(reg_id):
+        reg_id_variants.append(ObjectId(reg_id))
+
+    reg = await competition_registration_collection.find_one(
+        {"_id": {"$in": reg_id_variants}, "competition_id": {"$in": comp_match}}
+    )
+    target_coll = competition_registration_collection
+    if not reg:
+        reg = await registration_collection.find_one(
+            {
+                "_id": {"$in": reg_id_variants},
+                "$or": [{"activity_id": {"$in": comp_match}}, {"competition_id": {"$in": comp_match}}],
+            }
+        )
+        target_coll = registration_collection
+    if not reg:
+        raise HTTPException(status_code=404, detail="Participant registration not found")
+
+    email = (reg.get("user_email") or reg.get("email") or "").strip()
+    email_variants = list({e for e in (email, email.lower()) if e})
+
+    sub_query_or: list[dict] = [{"registration_id": {"$in": [str(reg_id), reg.get("_id")]}}]
+    if reg.get("submission_id"):
+        sub_id_raw = reg["submission_id"]
+        sub_query_or.append({"_id": ObjectId(sub_id_raw) if ObjectId.is_valid(str(sub_id_raw)) else sub_id_raw})
+    if email_variants:
+        sub_query_or.append({"user_email": {"$in": email_variants}})
+        sub_query_or.append({"email": {"$in": email_variants}})
+
+    subs = await competition_submission_collection.find(
+        {"competition_id": {"$in": comp_match}, "$or": sub_query_or},
+        {"_id": 1},
+    ).to_list(length=200)
+    sub_ids = [str(s["_id"]) for s in subs]
+    sub_oids = [s["_id"] for s in subs]
+
+    participant_or: list[dict] = [{"registration_id": str(reg_id)}, {"participant_id": str(reg_id)}]
+    if email_variants:
+        participant_or.extend([
+            {"participant_id": {"$in": email_variants}},
+            {"user_email": {"$in": email_variants}},
+            {"email": {"$in": email_variants}},
+        ])
+    if sub_ids:
+        participant_or.extend([
+            {"submission_id": {"$in": sub_ids}},
+            {"participant_id": {"$in": sub_ids}},
+        ])
+
+    comp_filter = {"competition_id": {"$in": comp_match}, "$or": participant_or}
+    await target_coll.delete_one({"_id": reg["_id"]})
+    deleted_subs = (
+        await competition_submission_collection.delete_many(
+            {"competition_id": {"$in": comp_match}, "_id": {"$in": sub_oids}}
+        )
+        if sub_oids
+        else None
+    )
+    if sub_ids:
+        await submission_review_collection.delete_many({"submission_id": {"$in": sub_ids}})
+    await judge_score_collection.delete_many(comp_filter)
+    await draft_score_collection.delete_many(comp_filter)
+    await judge_feedback_collection.delete_many(comp_filter)
+    await coi_skip_collection.delete_many(comp_filter)
+    deleted_votes = await audience_vote_collection.delete_many(comp_filter)
+    deleted_lb = await leaderboard_result_collection.delete_many(comp_filter)
+    if email_variants:
+        await certificate_collection.delete_many(
+            {"competition_id": {"$in": comp_match}, "user_email": {"$in": email_variants}}
+        )
+
+    # Clear active performer if this removed contestant was on stage
+    live_stage = comp.get("live_stage") or {}
+    curr_perf = live_stage.get("current_performer") or {}
+    curr_perf_email = (curr_perf.get("user_email") or "").strip().lower()
+    curr_perf_reg = str(curr_perf.get("registration_id") or "")
+    update_fields: dict[str, Any] = {"updated_at": datetime.now(timezone.utc)}
+    remaining_count = await competition_registration_collection.count_documents(
+        {"competition_id": {"$in": comp_match}, "status": {"$nin": ["cancelled", "rejected", "failed"]}}
+    )
+    update_fields["current_participants"] = remaining_count
+    if (email and curr_perf_email == email.lower()) or curr_perf_reg == str(reg_id):
+        update_fields["live_stage.current_performer"] = None
+
+    await competition_collection.update_one({"_id": comp["_id"]}, {"$set": update_fields})
+    await db["result_snapshots"].delete_many({"competition_id": {"$in": comp_match}})
+
+    await log_admin_action(
+        admin.get("email") or "admin",
+        "remove_competition_participant",
+        "competition",
+        comp_id_str,
+        metadata={
+            "registration_id": reg_id,
+            "removed_email": email,
+            "submissions_deleted": deleted_subs.deleted_count if deleted_subs else 0,
+            "votes_deleted": deleted_votes.deleted_count,
+            "leaderboard_deleted": deleted_lb.deleted_count,
+            "remaining_participants": remaining_count,
+        },
+    )
+    await ws_manager.broadcast_to_competition(
+        comp_id_str,
+        {
+            "event": "leaderboard_updated",
+            "competition_id": comp_id_str,
+            "action": "participant_removed",
+            "registration_id": reg_id,
+        },
+    )
+    return {
+        "success": True,
+        "message": "Participant and all related votes/scores/leaderboard records removed.",
+        "registration_id": reg_id,
+        "remaining_participants": remaining_count,
+        "votes_deleted": deleted_votes.deleted_count,
+        "leaderboard_deleted": deleted_lb.deleted_count,
+    }
+
+
+@router.post("/{comp_id}/reset-data")
+async def reset_competition_data(
+    comp_id: str,
+    req: CompetitionResetReq = Body(default=CompetitionResetReq()),
+    admin: dict = Depends(get_current_admin),
+):
+    """
+    Cleans leaderboard entries, audience votes, judge scores, draft scores, feedback, stage state,
+    and optionally all participant registrations for a competition while keeping competition settings intact.
+    """
+    comp, comp_id_str, comp_match = await _resolve_competition_or_404(comp_id)
+
+    comp_scope = {"competition_id": {"$in": comp_match}}
+    counts = {
+        "submissions": (await competition_submission_collection.delete_many(comp_scope)).deleted_count,
+        "submission_reviews": (await submission_review_collection.delete_many(comp_scope)).deleted_count,
+        "judge_scores": (await judge_score_collection.delete_many(comp_scope)).deleted_count,
+        "draft_scores": (await draft_score_collection.delete_many(comp_scope)).deleted_count,
+        "judge_feedbacks": (await judge_feedback_collection.delete_many(comp_scope)).deleted_count,
+        "coi_skips": (await coi_skip_collection.delete_many(comp_scope)).deleted_count,
+        "audience_votes": (await audience_vote_collection.delete_many(comp_scope)).deleted_count,
+        "leaderboard_results": (await leaderboard_result_collection.delete_many(comp_scope)).deleted_count,
+        "judging_sessions": (await judging_session_collection.delete_many(comp_scope)).deleted_count,
+        "stage_sessions": (await competition_stage_collection.delete_many(comp_scope)).deleted_count,
+        "result_snapshots": (await db["result_snapshots"].delete_many(comp_scope)).deleted_count,
+        "registrations": 0,
+        "certificates": 0,
+    }
+
+    update_set: dict[str, Any] = {
+        "results_published": False,
+        "results_approved": False,
+        "scores_locked": False,
+        "result_status": None,
+        "live_stage": None,
+        "judging_status": "pending",
+        "updated_at": datetime.now(timezone.utc),
+    }
+
+    if req.clear_registrations:
+        reg_deleted = (await competition_registration_collection.delete_many(comp_scope)).deleted_count
+        legacy_deleted = (
+            await registration_collection.delete_many(
+                {"$or": [{"activity_id": {"$in": comp_match}}, {"competition_id": {"$in": comp_match}}]}
+            )
+        ).deleted_count
+        counts["registrations"] = reg_deleted + legacy_deleted
+        counts["certificates"] = (await certificate_collection.delete_many(comp_scope)).deleted_count
+        update_set["current_participants"] = 0
+
+    await competition_collection.update_one({"_id": comp["_id"]}, {"$set": update_set})
+
+    await log_admin_action(
+        admin.get("email") or "admin",
+        "reset_competition_data",
+        "competition",
+        comp_id_str,
+        metadata={"clear_registrations": req.clear_registrations, "deleted": counts},
+    )
+    await ws_manager.broadcast_to_competition(
+        comp_id_str,
+        {
+            "event": "leaderboard_updated",
+            "competition_id": comp_id_str,
+            "action": "competition_reset",
+            "clear_registrations": req.clear_registrations,
+        },
+    )
+    return {
+        "success": True,
+        "message": (
+            "All registrations, leaderboard entries, votes, and scores cleaned for this competition."
+            if req.clear_registrations
+            else "Leaderboard, votes, and judge scores cleared (registrations preserved)."
+        ),
+        "deleted": counts,
+    }
+
 
 

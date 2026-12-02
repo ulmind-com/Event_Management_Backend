@@ -63,6 +63,12 @@ async def test_remove_participant_and_reset_competition_data():
             "category": "Senior",
             "status": "CONFIRMED",
             "payment_status": "PAID",
+            "is_present": True,
+            "attendance_status": "PRESENT",
+            "stage_status": "COMPLETED",
+            "is_on_stage": True,
+            "round_status": "QUALIFIED",
+            "qualified_rounds": [1, 2],
             "registered_at": datetime.now(timezone.utc),
         })
         reg_a_id = str(reg_a.inserted_id)
@@ -117,9 +123,20 @@ async def test_remove_participant_and_reset_competition_data():
             )
             assert lb_reset_res.status_code == 200, lb_reset_res.text
             assert await competition_registration_collection.count_documents({"competition_id": comp_id}) == 1
+            assert await competition_submission_collection.count_documents({"competition_id": comp_id}) == 1
             assert await judge_score_collection.count_documents({"competition_id": comp_id}) == 0
             assert await audience_vote_collection.count_documents({"competition_id": comp_id}) == 0
             assert await leaderboard_result_collection.count_documents({"competition_id": comp_id}) == 0
+            reg_b_after = await competition_registration_collection.find_one({"_id": ObjectId(reg_b_id)})
+            assert reg_b_after is not None
+            assert reg_b_after.get("is_present") is False
+            assert reg_b_after.get("attendance_status") is None
+            assert reg_b_after.get("stage_status") is None
+            assert reg_b_after.get("is_on_stage") is False
+            assert reg_b_after.get("qualified_rounds") is None
+            comp_mid = await competition_collection.find_one({"_id": ObjectId(comp_id)})
+            assert comp_mid is not None and comp_mid.get("current_participants") == 1
+            assert comp_mid.get("score_visible_for_public") is False
 
             # 3. Full reset clears all registrations too
             full_reset_res = await client.post(

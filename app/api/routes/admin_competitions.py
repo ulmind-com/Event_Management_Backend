@@ -3028,8 +3028,9 @@ async def reset_competition_data(
     comp, comp_id_str, comp_match = await _resolve_competition_or_404(comp_id)
 
     comp_scope = {"competition_id": {"$in": comp_match}}
+    sub_delete_filter = comp_scope if req.clear_registrations else {**comp_scope, "is_live_stage": True}
     counts = {
-        "submissions": (await competition_submission_collection.delete_many(comp_scope)).deleted_count,
+        "submissions": (await competition_submission_collection.delete_many(sub_delete_filter)).deleted_count,
         "submission_reviews": (await submission_review_collection.delete_many(comp_scope)).deleted_count,
         "judge_scores": (await judge_score_collection.delete_many(comp_scope)).deleted_count,
         "draft_scores": (await draft_score_collection.delete_many(comp_scope)).deleted_count,
@@ -3044,15 +3045,31 @@ async def reset_competition_data(
         "certificates": 0,
     }
 
+    existing_rounds = comp.get("rounds") if isinstance(comp.get("rounds"), list) else []
+    reset_rounds = []
+    for idx, rd in enumerate(existing_rounds):
+        r_num = int(rd.get("round_number") or (idx + 1))
+        reset_rounds.append({
+            **rd,
+            "round_number": r_num,
+            "status": "ACTIVE" if r_num == 1 else "UPCOMING",
+        })
+
     update_set: dict[str, Any] = {
         "results_published": False,
         "results_approved": False,
+        "score_visible_for_public": False,
         "scores_locked": False,
         "result_status": None,
         "live_stage": None,
         "judging_status": "pending",
+        "voting_status": "CLOSED",
+        "audience_voting_enabled": False,
+        "current_round": 1,
         "updated_at": datetime.now(timezone.utc),
     }
+    if reset_rounds:
+        update_set["rounds"] = reset_rounds
 
     if req.clear_registrations:
         reg_deleted = (await competition_registration_collection.delete_many(comp_scope)).deleted_count
@@ -3064,6 +3081,33 @@ async def reset_competition_data(
         counts["registrations"] = reg_deleted + legacy_deleted
         counts["certificates"] = (await certificate_collection.delete_many(comp_scope)).deleted_count
         update_set["current_participants"] = 0
+        update_set["registered_count"] = 0
+    else:
+        await competition_registration_collection.update_many(
+            comp_scope,
+            {
+                "$set": {
+                    "is_present": False,
+                    "attendance_status": None,
+                    "attended_at": None,
+                    "stage_status": None,
+                    "is_on_stage": False,
+                    "performed_at": None,
+                    "stage_order": None,
+                    "round_status": None,
+                    "eliminated_round": None,
+                    "round_number": None,
+                },
+                "$unset": {"qualified_rounds": ""},
+            },
+        )
+        await competition_submission_collection.update_many(
+            comp_scope,
+            {"$set": {"status": "SUBMITTED"}},
+        )
+        rem_count = await competition_registration_collection.count_documents(comp_scope)
+        update_set["current_participants"] = rem_count
+        update_set["registered_count"] = rem_count
 
     await competition_collection.update_one({"_id": comp["_id"]}, {"$set": update_set})
 

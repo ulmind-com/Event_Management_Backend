@@ -680,6 +680,17 @@ async def _calc_provisional_leaderboard(
             "verified_tick": is_user_verified
         })
 
+    has_active_voting = bool(
+        comp.get("audience_voting_enabled")
+        and str(comp.get("voting_status") or "").upper() == "OPEN"
+    )
+    if not has_active_voting:
+        participants_data = [
+            p
+            for p in participants_data
+            if float(p.get("judge_score") or 0.0) > 0.0 or int(p.get("audience_votes") or 0) > 0
+        ]
+
     final_leaderboard = RankingService.calculate_leaderboard(participants_data, max_audience_votes, max_judge_score, comp)
     category_leaderboards = RankingService.calculate_category_leaderboards(final_leaderboard)
     all_cats = [c.get("name") for c in comp.get("categories", []) if isinstance(c, dict) and c.get("name")]

@@ -138,6 +138,11 @@ async def test_remove_participant_and_reset_competition_data():
             assert comp_mid is not None and comp_mid.get("current_participants") == 1
             assert comp_mid.get("score_visible_for_public") is False
 
+            # Public leaderboard hides 0-score / 0-vote contestants when voting is closed
+            pub_lb = await client.get(f"/api/v1/competitions/{comp_id}/leaderboard")
+            assert pub_lb.status_code == 200, pub_lb.text
+            assert pub_lb.json()["leaderboard"] == []
+
             # 3. Full reset clears all registrations too
             full_reset_res = await client.post(
                 f"/api/admin/advanced-competitions/{comp_id}/reset-data",

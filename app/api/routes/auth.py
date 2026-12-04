@@ -1,3 +1,4 @@
+import asyncio
 import random
 import string
 import logging
@@ -81,7 +82,7 @@ async def register_step1(req: EmailRequest):
         except Exception:
             pass
 
-    send_otp_email(req.email, otp_code)
+    await asyncio.to_thread(send_otp_email, req.email, otp_code)
     return {"message": "OTP sent successfully."}
 
 @router.post("/register/step2")
@@ -161,7 +162,8 @@ async def register_step3(
     if profile_photo:
         profile_content = await profile_photo.read()
         if len(profile_content) > 0:
-            profile_url = upload_image(
+            profile_url = await asyncio.to_thread(
+                upload_image,
                 profile_content,
                 folder="eventora/profiles",
                 filename=profile_photo.filename,
@@ -173,7 +175,7 @@ async def register_step3(
                 )
 
     # Hash the password!
-    hashed_pwd = get_password_hash(password)
+    hashed_pwd = await asyncio.to_thread(get_password_hash, password)
 
     update_data = {
         "password_hash": hashed_pwd,
@@ -294,7 +296,7 @@ async def user_login(req: UserLoginReq):
             detail="Password not set for this account. If you signed in with Google, please use Google sign-in."
         )
         
-    if not verify_password(req.password, user["password_hash"]):
+    if not await asyncio.to_thread(verify_password, req.password, user["password_hash"]):
         raise HTTPException(status_code=401, detail="Incorrect email or password")
         
     try:
@@ -422,7 +424,7 @@ async def forgot_password_request(req: ForgotPasswordReq):
     )
 
     user_name = user.get("name") or user.get("full_name") or email.split("@")[0]
-    email_sent = send_password_reset_otp_email(email, otp_code, user_name)
+    email_sent = await asyncio.to_thread(send_password_reset_otp_email, email, otp_code, user_name)
 
     logger.info(f"Password reset OTP requested for user '{email}' (email_sent={email_sent})")
 
@@ -551,7 +553,7 @@ async def forgot_password_reset(req: ResetPasswordWithTokenReq):
         )
 
     # Hash new password
-    hashed_pwd = get_password_hash(req.new_password)
+    hashed_pwd = await asyncio.to_thread(get_password_hash, req.new_password)
     now = datetime.now(timezone.utc)
 
     # Update user password in database
@@ -570,7 +572,7 @@ async def forgot_password_reset(req: ResetPasswordWithTokenReq):
     # Send confirmation email
     user_name = user.get("name") or user.get("full_name") or email.split("@")[0]
     try:
-        send_password_reset_success_email(email, user_name)
+        await asyncio.to_thread(send_password_reset_success_email, email, user_name)
     except Exception as e:
         logger.warning(f"Failed to send password reset confirmation email: {e}")
 
@@ -640,7 +642,7 @@ async def forgot_password_direct_confirm(req: DirectResetPasswordReq):
         raise HTTPException(status_code=400, detail="Invalid verification code.")
 
     # Hash new password
-    hashed_pwd = get_password_hash(req.new_password)
+    hashed_pwd = await asyncio.to_thread(get_password_hash, req.new_password)
     now = datetime.now(timezone.utc)
 
     await user_collection.update_one(
@@ -656,7 +658,7 @@ async def forgot_password_direct_confirm(req: DirectResetPasswordReq):
 
     user_name = user.get("name") or user.get("full_name") or email.split("@")[0]
     try:
-        send_password_reset_success_email(email, user_name)
+        await asyncio.to_thread(send_password_reset_success_email, email, user_name)
     except Exception as e:
         logger.warning(f"Failed to send password reset confirmation email: {e}")
 
@@ -937,12 +939,12 @@ async def auth_complete_profile(
     if password is not None and password.strip():
         if len(password.strip()) < 6:
             raise HTTPException(status_code=400, detail="Password must be at least 6 characters")
-        update_data["password_hash"] = get_password_hash(password.strip())
+        update_data["password_hash"] = await asyncio.to_thread(get_password_hash, password.strip())
 
     if profile_photo:
         p_bytes = await profile_photo.read()
         if len(p_bytes) > 0:
-            url = upload_image(p_bytes, folder="eventora/profiles", filename=profile_photo.filename)
+            url = await asyncio.to_thread(upload_image, p_bytes, folder="eventora/profiles", filename=profile_photo.filename)
             if url:
                 update_data["profile_photo"] = url
             else:
@@ -1031,7 +1033,7 @@ async def auth_complete_profile_json(
     if req.password and req.password.strip():
         if len(req.password.strip()) < 6:
             raise HTTPException(status_code=400, detail="Password must be at least 6 characters")
-        update_data["password_hash"] = get_password_hash(req.password.strip())
+        update_data["password_hash"] = await asyncio.to_thread(get_password_hash, req.password.strip())
     if req.profile_photo and req.profile_photo.strip():
         update_data["profile_photo"] = req.profile_photo.strip()
 

@@ -11,9 +11,11 @@ client = AsyncIOMotorClient(
     connectTimeoutMS=10000,
     socketTimeoutMS=15000,
     waitQueueTimeoutMS=10000,
-    maxPoolSize=250,
-    minPoolSize=20,
+    maxPoolSize=150,
+    minPoolSize=5,
     maxIdleTimeMS=60000,
+    retryWrites=True,
+    retryReads=True,
 )
 db = client.eventora_db
 

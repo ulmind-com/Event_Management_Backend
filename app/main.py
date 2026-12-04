@@ -9,6 +9,7 @@ from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 from app.core.config import settings
 from app.api.api import api_router
+import asyncio
 import logging
 
 main_logger = logging.getLogger("eventora.main")
@@ -56,6 +57,11 @@ app.include_router(api_router, prefix="/api")
 def root():
     return {"message": "Upgrade Talents India API is running", "docs": "/docs"}
 
+@app.get("/health", tags=["root"])
+@app.get("/api/health", tags=["root"])
+def health():
+    return {"status": "ok"}
+
 @app.post("/razorpay/webhook", status_code=200, tags=["razorpay-webhook"])
 async def root_razorpay_webhook(
     request: Request,
@@ -80,30 +86,43 @@ async def root_razorpay_webhook_status():
     from app.api.routes.payments import razorpay_webhook_status
     return await razorpay_webhook_status()
 
-@app.on_event("startup")
-async def startup_event():
-    # Pre-warm Firebase Admin SDK and Google Auth public certs safely at startup
+
+_startup_warm_task: Optional[asyncio.Task] = None
+
+
+async def _background_startup_warm_and_indexes():
+    """Run remote cert fetches & MongoDB index ensures outside the blocking startup path."""
     try:
         from app.services.firebase_auth_service import init_firebase_admin, _get_google_public_certs
         init_firebase_admin()
         await _get_google_public_certs()
-    except Exception:
-        pass
+    except Exception as e:
+        main_logger.warning(f"Startup Firebase/cert prewarm skipped: {e}")
 
-    # Initialize high-performance core database indexes
     try:
         from app.core.db_indexes import init_core_database_indexes
         await init_core_database_indexes()
-    except Exception:
-        pass
+    except Exception as e:
+        main_logger.warning(f"Startup core DB index init skipped: {e}")
 
-    # Initialize notification indexes safely
-    from app.core.notification_indexes import init_notification_indexes
-    await init_notification_indexes()
+    try:
+        from app.core.notification_indexes import init_notification_indexes
+        await init_notification_indexes()
+    except Exception as e:
+        main_logger.warning(f"Startup notification index init skipped: {e}")
 
-    # Initialize KYC indexes safely
-    from app.core.kyc_indexes import init_kyc_indexes
-    await init_kyc_indexes()
+    try:
+        from app.core.kyc_indexes import init_kyc_indexes
+        await init_kyc_indexes()
+    except Exception as e:
+        main_logger.warning(f"Startup KYC index init skipped: {e}")
+
+
+@app.on_event("startup")
+async def startup_event():
+    global _startup_warm_task
+    # Do not block Uvicorn readiness on remote HTTPS calls or index locks
+    _startup_warm_task = asyncio.create_task(_background_startup_warm_and_indexes())
 
     # Start background coin expiry worker (runs periodically, fully idempotent)
     ExpiryWorker.start(interval_seconds=3600)
@@ -116,6 +135,8 @@ async def startup_event():
 
 @app.on_event("shutdown")
 async def shutdown_event():
+    if _startup_warm_task and not _startup_warm_task.done():
+        _startup_warm_task.cancel()
     await ExpiryWorker.stop()
     await NotificationSchedulerWorker.stop()
     from app.services.payment_reconciliation import PaymentReconciliationService

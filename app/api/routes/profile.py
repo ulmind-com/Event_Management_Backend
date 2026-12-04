@@ -272,6 +272,8 @@ async def get_my_dashboard(current_user: dict = Depends(get_current_user_allow_i
                 c_info = await competition_collection.find_one({"_id": ObjectId(comp_id_str)})
             
             sub = await competition_submission_collection.find_one({"competition_id": comp_id_str, "user_email": email})
+            from app.services.competition_stage_service import CompetitionStageService
+            sub_media = CompetitionStageService._extract_submission_media(sub)
             sub_id = str(sub["_id"]) if sub else ""
 
             score_match = [{"participant_id": email}, {"user_email": email}]
@@ -314,9 +316,13 @@ async def get_my_dashboard(current_user: dict = Depends(get_current_user_allow_i
                     "stage_status": curr_perf.get("stage_status", "ON_STAGE")
                 } if curr_perf else None,
                 "fee": ar.get("fee", 0),
-                "has_submitted": bool(sub),
+                "has_submitted": bool(sub and (sub_media["media_files"] or (isinstance(sub.get("files"), dict) and len(sub["files"]) > 0))),
                 "submission_id": str(sub["_id"]) if sub else None,
+                "submission_files": sub_media["files"] if sub else {},
+                "audio_url": sub_media["audio_url"] if sub else None,
+                "submission_url": sub_media["submission_url"] if sub else None,
                 "submitted_at": sub.get("submitted_at") if sub else None,
+                "updated_at": sub.get("updated_at") if sub else None,
                 "rank": rank_val,
                 "score": score_val,
                 "registered_at": ar.get("registered_at"),

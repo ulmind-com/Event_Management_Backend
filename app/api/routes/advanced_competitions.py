@@ -35,6 +35,9 @@ from app.services.competition_lifecycle import (
     evaluate_competition_registration_status,
 )
 from app.services.competition_submission_config import enrich_competition_submission_config
+from app.services.competition_stage_service import CompetitionStageService
+from app.core.cache import FastCache
+from app.core.websocket import ws_manager
 from app.services.share_service import ShareService
 from app.schemas.share import ShareLinkResponse
 
@@ -473,10 +476,19 @@ async def get_my_competition_registration_status(
         or existing.get("is_confirmed") is True
     )
 
-    sub = await competition_submission_collection.find_one({
-        "competition_id": str(comp_id),
-        "user_email": user_email
-    })
+    # Pick authoritative submission (preferring real media files over empty live-stage placeholders)
+    c_variants: List[Any] = [str(comp_id)]
+    if ObjectId.is_valid(str(comp_id)):
+        c_variants.append(ObjectId(str(comp_id)))
+    matching_subs = await competition_submission_collection.find({
+        "competition_id": {"$in": c_variants},
+        "user_email": {"$regex": f"^{re.escape(user_email)}$", "$options": "i"},
+    }).to_list(length=20)
+    sub = None
+    for candidate in matching_subs:
+        sub = CompetitionStageService._merge_best_submission(sub, candidate)
+    media_meta = CompetitionStageService._extract_submission_media(sub)
+    has_media = bool(sub and (media_meta["media_files"] or (isinstance(sub.get("files"), dict) and len(sub["files"]) > 0)))
 
     return {
         "is_registered": True,
@@ -488,8 +500,13 @@ async def get_my_competition_registration_status(
         "cash_payment": bool(existing.get("cash_payment", False)),
         "cash_status": existing.get("cash_status", ""),
         "registration_reference": existing.get("registration_reference") or existing.get("order_reference"),
-        "has_submitted": bool(sub),
+        "has_submitted": has_media,
         "submission_id": str(sub["_id"]) if sub else None,
+        "submission_files": media_meta["files"] if sub else {},
+        "submission_url": media_meta["submission_url"] if sub else None,
+        "audio_url": media_meta["audio_url"] if sub else None,
+        "submitted_at": (sub.get("submitted_at") or sub.get("created_at")) if sub else None,
+        "updated_at": sub.get("updated_at") if sub else None,
         "registered_at": existing.get("registered_at") or existing.get("created_at")
     }
 
@@ -925,15 +942,25 @@ async def submit_files(
     if not comp:
         raise HTTPException(status_code=404, detail="Competition not found")
 
+    if comp.get("results_published"):
+        raise HTTPException(
+            status_code=403,
+            detail="Official results have already been published. Entries can no longer be edited."
+        )
+
     user_email = user.get("email")
     if not user_email:
         raise HTTPException(status_code=401, detail="User email not found in session.")
 
-    # Verify confirmed registration
+    # Verify confirmed registration (supports online paid, free, and confirmed cash-on-spot)
     reg = await competition_registration_collection.find_one({
-        "competition_id": str(comp_id), 
+        "competition_id": str(comp_id),
         "user_email": user_email,
-        "status": RegistrationStatus.CONFIRMED.value
+        "$or": [
+            {"status": RegistrationStatus.CONFIRMED.value},
+            {"is_confirmed": True},
+            {"payment_status": {"$in": [PaymentStatus.PAID.value, PaymentStatus.NOT_REQUIRED.value]}},
+        ],
     })
     if not reg:
         legacy_reg = await registration_collection.find_one({
@@ -1106,25 +1133,50 @@ async def submit_files(
 
         uploaded_urls[norm_field_name] = cloud_url
 
-    # Check existing submission to update or insert fresh
-    existing_sub = await competition_submission_collection.find_one({
-        "competition_id": str(comp_id),
-        "user_email": user_email
-    })
+    # Check existing submission (including any live-stage record) to replace/merge cleanly
+    c_variants: List[Any] = [str(comp_id)]
+    if ObjectId.is_valid(str(comp_id)):
+        c_variants.append(ObjectId(str(comp_id)))
+    existing_candidates = await competition_submission_collection.find({
+        "competition_id": {"$in": c_variants},
+        "user_email": {"$regex": f"^{re.escape(user_email)}$", "$options": "i"},
+    }).to_list(length=20)
+    existing_sub = None
+    for candidate in existing_candidates:
+        existing_sub = CompetitionStageService._merge_best_submission(existing_sub, candidate)
 
+    now_utc = datetime.now(timezone.utc)
     sub_category = reg.get("category") or comp.get("category") or "General"
     sub_dob = reg.get("date_of_birth") or user.get("date_of_birth") or user.get("dob")
     sub_age = reg.get("age") or user.get("age")
+
+    if existing_sub:
+        prev_files = existing_sub.get("files") if isinstance(existing_sub.get("files"), dict) else {}
+        merged_files = {**prev_files, **uploaded_urls}
+        is_edit = bool(prev_files)
+    else:
+        merged_files = dict(uploaded_urls)
+        is_edit = False
+
+    media_meta = CompetitionStageService._extract_submission_media({"files": merged_files})
+    primary_sub_url = media_meta["submission_url"] or next(iter(merged_files.values()), None)
+    primary_audio_url = media_meta["audio_url"]
+
     if existing_sub:
         await competition_submission_collection.update_one(
             {"_id": existing_sub["_id"]},
             {"$set": {
-                "files": uploaded_urls,
+                "competition_id": str(comp_id),
+                "user_email": user_email,
+                "files": merged_files,
+                "audio_url": primary_audio_url,
+                "submission_url": primary_sub_url,
+                "media_url": primary_sub_url,
                 "category": sub_category,
                 "date_of_birth": sub_dob,
                 "age": sub_age,
-                "status": SubmissionStatus.SUBMITTED.value,
-                "updated_at": datetime.now(timezone.utc)
+                "status": existing_sub.get("status") if existing_sub.get("status") in ("APPROVED", "Scored") else SubmissionStatus.SUBMITTED.value,
+                "updated_at": now_utc,
             }}
         )
         sub_id = str(existing_sub["_id"])
@@ -1135,14 +1187,73 @@ async def submit_files(
             "category": sub_category,
             "date_of_birth": sub_dob,
             "age": sub_age,
-            "files": uploaded_urls,
+            "files": merged_files,
+            "audio_url": primary_audio_url,
+            "submission_url": primary_sub_url,
+            "media_url": primary_sub_url,
             "status": SubmissionStatus.SUBMITTED.value,
-            "submitted_at": datetime.now(timezone.utc)
+            "submitted_at": now_utc,
+            "updated_at": now_utc,
         }
         res = await competition_submission_collection.insert_one(doc)
         sub_id = str(res.inserted_id)
 
-    return {"message": "Submission successful", "submission_id": sub_id, "files": uploaded_urls, "category": sub_category}
+    # Keep registration & active live stage performer synchronized with updated track/media
+    try:
+        await competition_registration_collection.update_many(
+            {"competition_id": str(comp_id), "user_email": {"$regex": f"^{re.escape(user_email)}$", "$options": "i"}},
+            {"$set": {
+                "submission_id": sub_id,
+                "submission_url": primary_sub_url,
+                "audio_url": primary_audio_url,
+                "updated_at": now_utc,
+            }},
+        )
+        live_curr = (comp.get("live_stage") or {}).get("current_performer") or {}
+        if (live_curr.get("user_email") or "").strip().lower() == user_email.strip().lower():
+            await competition_collection.update_one(
+                {"_id": c_id},
+                {"$set": {
+                    "live_stage.current_performer.submission_id": sub_id,
+                    "live_stage.current_performer.files": merged_files,
+                    "live_stage.current_performer.media_files": media_meta["media_files"],
+                    "live_stage.current_performer.submission_url": primary_sub_url,
+                    "live_stage.current_performer.audio_url": primary_audio_url,
+                }},
+            )
+    except Exception:
+        pass
+
+    FastCache.delete(f"pub_live_stage_{comp_id}")
+    FastCache.delete(f"pub_live_stage_{c_id}")
+
+    try:
+        payload_evt = {
+            "event": "submission_updated",
+            "type": "SUBMISSION_UPDATED",
+            "competition_id": str(comp_id),
+            "submission_id": sub_id,
+            "user_email": user_email,
+            "audio_url": primary_audio_url,
+            "submission_url": primary_sub_url,
+            "timestamp": now_utc.isoformat(),
+        }
+        await ws_manager.broadcast_to_competition(str(comp_id), payload_evt)
+        await ws_manager.broadcast_to_topic("admin:competitions", payload_evt)
+        await ws_manager.broadcast_to_topic("admin:events", payload_evt)
+    except Exception:
+        pass
+
+    return {
+        "message": "Submission updated successfully" if is_edit else "Submission successful",
+        "is_update": is_edit,
+        "submission_id": sub_id,
+        "files": merged_files,
+        "audio_url": primary_audio_url,
+        "submission_url": primary_sub_url,
+        "updated_at": now_utc.isoformat(),
+        "category": sub_category,
+    }
 
 
 class CompetitionPaymentVerifyReq(BaseModel):

@@ -1745,17 +1745,30 @@ async def list_competition_participants(
 
     submissions_map = {}
     if emails:
+        from app.services.competition_stage_service import CompetitionStageService
+        raw_sub_docs_by_email: Dict[str, dict] = {}
         subs = await competition_submission_collection.find({
             "competition_id": {"$in": comp_match},
             "user_email": {"$in": emails}
-        }).to_list(length=len(emails) * 2)
+        }).to_list(length=len(emails) * 3)
         for s in subs:
-            s["_id"] = str(s["_id"])
-            submissions_map[s.get("user_email")] = {
-                "submission_id": str(s.get("_id")),
+            u_em = (s.get("user_email") or "").strip()
+            if not u_em:
+                continue
+            raw_sub_docs_by_email[u_em] = CompetitionStageService._merge_best_submission(
+                raw_sub_docs_by_email.get(u_em), s
+            )
+        for u_em, s in raw_sub_docs_by_email.items():
+            s_id = str(s.get("_id"))
+            media_meta = CompetitionStageService._extract_submission_media(s)
+            submissions_map[u_em] = {
+                "submission_id": s_id,
                 "status": s.get("status", "SUBMITTED"),
                 "submitted_at": s.get("submitted_at"),
-                "files": s.get("files", {})
+                "updated_at": s.get("updated_at"),
+                "files": media_meta["files"] or s.get("files", {}),
+                "audio_url": media_meta["audio_url"],
+                "submission_url": media_meta["submission_url"],
             }
 
     all_regs = await competition_registration_collection.find({"competition_id": {"$in": comp_match}}).to_list(length=5000)

@@ -48,10 +48,15 @@ class PaymentService:
         order_notes["booking_reference"] = booking_reference
         order_notes["type"] = "ticket_booking"
 
-        provider_order_id = f"order_rzp_{booking_reference}"
+        provider_order_id: Optional[str] = None
         status = "PENDING_CONFIGURATION"
+        error_detail: Optional[str] = None
 
-        if client and key_id:
+        if amount_paise < 100:
+            logger.warning(f"Invalid Razorpay amount ({amount_paise} paise) for {booking_reference}")
+            status = "ORDER_CREATION_FAILED"
+            error_detail = "Minimum payable amount for online payment is ₹1.00."
+        elif client and key_id:
             try:
                 order_payload = {
                     "amount": amount_paise,
@@ -61,15 +66,16 @@ class PaymentService:
                 }
                 rzp_order = await asyncio.to_thread(client.order.create, data=order_payload)
                 provider_order_id = rzp_order.get("id")
-                status = "CREATED"
+                status = "CREATED" if provider_order_id else "ORDER_CREATION_FAILED"
                 logger.info(f"Created live Razorpay order {provider_order_id} for booking {booking_reference}")
             except Exception as e:
-                logger.warning(f"Live Razorpay order creation for {booking_reference} encountered issue: {e}")
-                # Fallback to deterministic provider order id for test/mock resilience
-                provider_order_id = f"order_rzp_{booking_reference}"
-                status = "CREATED"
+                logger.error(f"Live Razorpay order creation for {booking_reference} failed: {e}")
+                provider_order_id = None
+                status = "ORDER_CREATION_FAILED"
+                error_detail = str(e)
         else:
             logger.warning("Razorpay credentials not configured in environment.")
+            error_detail = "Razorpay credentials not configured on server."
 
         checkout_data = {
             "key": key_id,
@@ -89,9 +95,10 @@ class PaymentService:
             "amount_paise": amount_paise,
             "currency": currency,
             "status": status,
+            "error": error_detail,
             "key_id": key_id,
             "checkout_data": checkout_data,
-            "payment_url": f"https://api.razorpay.com/v1/checkout/{provider_order_id}"
+            "payment_url": f"https://api.razorpay.com/v1/checkout/{provider_order_id}" if provider_order_id else None
         }
 
     @classmethod

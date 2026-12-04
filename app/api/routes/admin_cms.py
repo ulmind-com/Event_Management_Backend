@@ -1806,6 +1806,12 @@ async def _fetch_admin_bookings(
         query["event_id"] = str(event_id)
     if status:
         query["booking_status"] = status
+    else:
+        # Exclude abandoned/cancelled/expired unpaid online attempts from the default Gate Roster
+        query["$or"] = [
+            {"booking_status": "CONFIRMED"},
+            {"payment_status": {"$in": ["PAID", "SUCCESS", "NOT_REQUIRED"]}},
+        ]
     if payment_status:
         query["payment_status"] = payment_status.upper()
     if payment_method:
@@ -1838,7 +1844,11 @@ async def _fetch_admin_bookings(
         if matched_emails:
             search_conditions.append({"user_email": {"$in": matched_emails}})
 
-        query["$or"] = search_conditions
+        if "$or" in query:
+            default_filter = query.pop("$or")
+            query["$and"] = [{"$or": default_filter}, {"$or": search_conditions}]
+        else:
+            query["$or"] = search_conditions
 
     total = await booking_collection.count_documents(query)
     raw_bookings = await booking_collection.find(query).sort("booked_at", -1).skip(skip).limit(limit).to_list(length=limit)
@@ -1940,7 +1950,9 @@ async def _fetch_admin_bookings(
                 if not b_id or b_ref != b_id:
                     issued_map[b_ref].append(ticket_entry)
 
-    stats_query = {"event_id": str(event_id)} if event_id else {}
+    stats_query: Dict[str, Any] = {"booking_status": "CONFIRMED"}
+    if event_id:
+        stats_query["event_id"] = str(event_id)
     all_for_stats = await booking_collection.find(stats_query).to_list(length=2000)
     total_tickets = sum(int(b.get("quantity", 1)) for b in all_for_stats)
     total_revenue = sum(
@@ -1974,8 +1986,16 @@ async def _fetch_admin_bookings(
         )
         is_cash_b = (raw_p_method == "CASH" or bool(b.get("cash_payment")))
         is_paid = (raw_p_status in ["PAID", "SUCCESS", "NOT_REQUIRED"] or b_cash_done)
-        p_status = "PAID" if is_paid else "PENDING"
-        p_display = "SUCCESS" if is_paid else "PENDING"
+        raw_b_status = (b.get("booking_status") or "CONFIRMED").upper()
+        if is_paid:
+            p_status = "PAID"
+            p_display = "SUCCESS"
+        elif raw_b_status in ("CANCELLED", "EXPIRED") or raw_p_status == "FAILED":
+            p_status = raw_b_status if raw_b_status in ("CANCELLED", "EXPIRED") else "FAILED"
+            p_display = p_status
+        else:
+            p_status = "PENDING"
+            p_display = "PENDING"
 
         # Volunteer Check-in tracking
         b_checked_in = bool(b.get("is_checked_in") or any(t.get("is_checked_in") for t in b_tix))

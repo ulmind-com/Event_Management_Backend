@@ -142,7 +142,7 @@ async def get_event_booked_seats(event_id: str, hold_token: Optional[str] = None
                 "booking_status": "PENDING",
                 "$or": [
                     {"expires_at": {"$gt": now_utc}},
-                    {"expires_at": {"$exists": False}}
+                    {"expires_at": {"$exists": False}, "booked_at": {"$gt": now_utc - timedelta(minutes=5)}}
                 ]
             }
         ]
@@ -271,7 +271,7 @@ async def hold_event_seats(event_id: str, req: SeatHoldRequest):
                 "booking_status": "PENDING",
                 "$or": [
                     {"expires_at": {"$gt": now_utc}},
-                    {"expires_at": {"$exists": False}}
+                    {"expires_at": {"$exists": False}, "booked_at": {"$gt": now_utc - timedelta(minutes=5)}}
                 ]
             }
         ]

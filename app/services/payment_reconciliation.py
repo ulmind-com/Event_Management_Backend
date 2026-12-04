@@ -340,34 +340,88 @@ class PaymentReconciliationService:
     # ──────────────────────────────────────────────────────────────────────────
 
     @classmethod
+    async def _expire_unpaid_online_booking(cls, booking_doc: dict, now_utc: datetime) -> bool:
+        """Atomically expires an unpaid PENDING online booking and restores ticket inventory."""
+        async with database_transaction() as session:
+            up_res = await booking_collection.update_one(
+                {
+                    "_id": booking_doc["_id"],
+                    "booking_status": BookingStatus.PENDING.value,
+                    "payment_status": PaymentStatus.PENDING.value,
+                },
+                {
+                    "$set": {
+                        "booking_status": BookingStatus.EXPIRED.value,
+                        "payment_status": PaymentStatus.FAILED.value,
+                        "payment_status_display": "EXPIRED",
+                        "expired_at": now_utc,
+                        "cancellation_reason": "PAYMENT_TTL_EXPIRED",
+                    }
+                },
+                session=session,
+            )
+            if up_res.modified_count == 0:
+                return False
+
+            items = booking_doc.get("items") or []
+            restored_any = False
+            for it in items:
+                tid = it.get("ticket_id")
+                qty = int(it.get("quantity") or 0)
+                if tid and qty > 0 and ObjectId.is_valid(str(tid)):
+                    await ticket_collection.update_one(
+                        {"_id": ObjectId(str(tid))},
+                        {"$inc": {"available": qty}},
+                        session=session,
+                    )
+                    restored_any = True
+
+            if not restored_any:
+                tid = booking_doc.get("ticket_id")
+                qty = int(booking_doc.get("quantity") or 0)
+                if tid and qty > 0 and ObjectId.is_valid(str(tid)):
+                    await ticket_collection.update_one(
+                        {"_id": ObjectId(str(tid))},
+                        {"$inc": {"available": qty}},
+                        session=session,
+                    )
+        return True
+
+    @classmethod
     async def reconcile_pending_payments(cls) -> Dict[str, Any]:
         """
-        Scans all pending transactions older than 5 minutes that have a provider_order_id.
+        Scans all pending transactions older than 5 minutes.
         Queries Razorpay API to inspect actual payment status.
         If Razorpay has captured the payment -> recovers and confirms the order automatically!
-        If Razorpay payment failed/expired -> marks failed and restores inventory.
+        If Razorpay payment was never completed past TTL -> expires booking and restores inventory.
         """
         client = PaymentService.get_client()
-        if not client:
-            return {"status": "SKIPPED", "reason": "Razorpay client not configured"}
-
         now_utc = datetime.now(timezone.utc)
         min_age = now_utc - timedelta(minutes=5)
-        max_age = now_utc - timedelta(hours=24)
+        max_age = now_utc - timedelta(days=7)
 
         recovered_bookings = 0
+        expired_bookings = 0
         recovered_competitions = 0
 
-        # 1. Check Pending Bookings
+        # 1. Check Pending Online Bookings (both past expires_at or >5m old)
         pending_bookings = await booking_collection.find({
-            "payment_status": "PENDING",
-            "provider_order_id": {"$exists": True, "$ne": None},
+            "booking_status": BookingStatus.PENDING.value,
+            "payment_status": PaymentStatus.PENDING.value,
             "booked_at": {"$lt": min_age, "$gt": max_age}
-        }).to_list(length=100)
+        }).to_list(length=200)
 
         for b in pending_bookings:
             order_id = b.get("provider_order_id")
-            if not order_id or order_id.startswith("order_rzp_mock") or order_id.startswith("order_rzp_BKG-"):
+            expires_at = b.get("expires_at")
+            if isinstance(expires_at, datetime) and expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            is_past_ttl = bool(expires_at <= now_utc) if isinstance(expires_at, datetime) else True
+
+            if not client or not order_id or str(order_id).startswith("order_rzp_"):
+                if is_past_ttl and (b.get("payment_method") or "ONLINE").upper() == "ONLINE":
+                    if await cls._expire_unpaid_online_booking(b, now_utc):
+                        expired_bookings += 1
                 continue
 
             try:
@@ -401,10 +455,21 @@ class PaymentReconciliationService:
                         "status": "RECOVERED_AUTOMATICALLY",
                         "recovered_at": now_utc
                     })
+                elif is_past_ttl and (b.get("payment_method") or "ONLINE").upper() == "ONLINE":
+                    if await cls._expire_unpaid_online_booking(b, now_utc):
+                        expired_bookings += 1
+                        logger.info(f"Expired unpaid online booking {b.get('booking_reference')} and restored seats.")
             except Exception as e:
                 logger.error(f"Error checking Razorpay order {order_id} for booking: {e}")
 
         # 2. Check Pending Competition Registrations
+        if not client:
+            return {
+                "recovered_bookings": recovered_bookings,
+                "expired_bookings": expired_bookings,
+                "recovered_competitions": 0,
+                "status": "PARTIAL_NO_CLIENT",
+            }
         pending_regs = await competition_registration_collection.find({
             "payment_status": "PENDING",
             "provider_order_id": {"$exists": True, "$ne": None},
@@ -446,10 +511,11 @@ class PaymentReconciliationService:
 
         logger.info(
             f"Payment reconciliation cycle complete: {recovered_bookings} bookings recovered, "
-            f"{recovered_competitions} competitions recovered."
+            f"{expired_bookings} unpaid online bookings expired, {recovered_competitions} competitions recovered."
         )
         return {
             "recovered_bookings": recovered_bookings,
+            "expired_bookings": expired_bookings,
             "recovered_competitions": recovered_competitions,
             "timestamp": now_utc.isoformat()
         }

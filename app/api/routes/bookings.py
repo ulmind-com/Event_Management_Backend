@@ -10,6 +10,7 @@ from app.core.idempotency import IdempotencyManager
 from app.core.transactions import database_transaction
 from app.core.concurrency import ResourceLockManager
 from datetime import datetime, timezone, timedelta
+import asyncio
 import re
 import uuid
 import logging
@@ -442,7 +443,7 @@ async def create_booking(
                         "booking_status": "PENDING",
                         "$or": [
                             {"expires_at": {"$gt": now_utc}},
-                            {"expires_at": {"$exists": False}}
+                            {"expires_at": {"$exists": False}, "booked_at": {"$gt": now_utc - timedelta(minutes=5)}}
                         ]
                     }
                 ]
@@ -661,10 +662,26 @@ async def create_booking(
 @router.get("/my")
 async def get_my_bookings(current_user: dict = Depends(get_current_user)):
     user_email = (current_user.get("email") or "").strip()
+    now_utc = datetime.now(timezone.utc)
     bookings = await booking_collection.find({
-        "$or": [
-            {"user_email": user_email},
-            {"user_email": user_email.lower()}
+        "$and": [
+            {
+                "$or": [
+                    {"user_email": user_email},
+                    {"user_email": user_email.lower()}
+                ]
+            },
+            {
+                "$or": [
+                    {"booking_status": BookingStatus.CONFIRMED.value},
+                    {"payment_status": {"$in": [PaymentStatus.PAID.value, PaymentStatus.NOT_REQUIRED.value, PaymentStatus.REFUNDED.value]}},
+                    {"payment_method": {"$in": ["CASH", "OFFLINE"]}},
+                    {
+                        "booking_status": BookingStatus.PENDING.value,
+                        "expires_at": {"$gt": now_utc}
+                    }
+                ]
+            }
         ]
     }).sort("booked_at", -1).to_list(length=100)
     for b in bookings:
@@ -719,6 +736,148 @@ async def get_my_bookings(current_user: dict = Depends(get_current_user)):
             b["tickets"] = []
     return bookings
 
+async def _restore_booking_inventory(booking: dict, session=None) -> None:
+    """Safely restores ticket tier `available` counts for single-tier or multi-tier bookings."""
+    items = booking.get("items") or []
+    restored_any = False
+    for it in items:
+        tid = it.get("ticket_id")
+        qty = int(it.get("quantity") or 0)
+        if tid and qty > 0 and ObjectId.is_valid(str(tid)):
+            await ticket_collection.update_one(
+                {"_id": ObjectId(str(tid))},
+                {"$inc": {"available": qty}},
+                session=session
+            )
+            restored_any = True
+
+    if not restored_any:
+        tid = booking.get("ticket_id")
+        qty = int(booking.get("quantity") or 0)
+        if tid and qty > 0 and ObjectId.is_valid(str(tid)):
+            await ticket_collection.update_one(
+                {"_id": ObjectId(str(tid))},
+                {"$inc": {"available": qty}},
+                session=session
+            )
+
+
+@router.post("/{booking_id}/cancel-pending")
+async def cancel_pending_online_booking(booking_id: str, current_user: dict = Depends(get_current_user)):
+    """
+    Safely releases a PENDING online Razorpay booking when the user closes or
+    abandons checkout before completing payment. Queries Razorpay first so a
+    simultaneously captured payment is confirmed rather than cancelled.
+    """
+    clean_id = str(booking_id or "").strip()
+    user_email = (current_user.get("email") or "").strip().lower()
+
+    booking = None
+    if ObjectId.is_valid(clean_id):
+        booking = await booking_collection.find_one({"_id": ObjectId(clean_id)})
+    if not booking:
+        booking = await booking_collection.find_one({
+            "$or": [
+                {"booking_reference": clean_id},
+                {"_id": clean_id}
+            ]
+        })
+    if not booking:
+        raise HTTPException(status_code=404, detail="Booking not found")
+
+    bkg_email = (booking.get("user_email") or "").strip().lower()
+    if bkg_email and user_email and bkg_email != user_email and current_user.get("role") != "super_admin":
+        raise HTTPException(status_code=403, detail="Unauthorized")
+
+    b_status = (booking.get("booking_status") or "").upper()
+    p_status = (booking.get("payment_status") or "").upper()
+    if b_status in [BookingStatus.CANCELLED.value, BookingStatus.EXPIRED.value]:
+        return {
+            "status": "ALREADY_RELEASED",
+            "cancelled": True,
+            "confirmed": False,
+            "released_seats": booking.get("seats", []),
+        }
+
+    if b_status == BookingStatus.CONFIRMED.value or p_status == PaymentStatus.PAID.value:
+        return {
+            "status": "ALREADY_CONFIRMED",
+            "cancelled": False,
+            "confirmed": True,
+            "booking_reference": booking.get("booking_reference"),
+        }
+
+    if (booking.get("payment_method") or "ONLINE").upper() != "ONLINE":
+        raise HTTPException(status_code=400, detail="Only pending online checkouts can be released via this endpoint.")
+
+    provider_order_id = booking.get("provider_order_id")
+    if provider_order_id and str(provider_order_id).startswith("order_") and not str(provider_order_id).startswith("order_rzp_"):
+        try:
+            client = PaymentService.get_client()
+            if client:
+                payments_resp = await asyncio.to_thread(client.order.payments, str(provider_order_id))
+                items = payments_resp.get("items", []) if isinstance(payments_resp, dict) else []
+                captured = next((p for p in items if p.get("status") == "captured"), None)
+                if captured:
+                    from app.services.payment_reconciliation import PaymentReconciliationService
+                    await PaymentReconciliationService.confirm_booking_transactionally(
+                        booking=booking,
+                        payment_id=captured.get("id"),
+                        order_id=str(provider_order_id),
+                        payment_provider="RAZORPAY",
+                        source="ABANDON_CHECK_CONFIRMATION",
+                    )
+                    return {
+                        "status": "PAYMENT_CAPTURED",
+                        "cancelled": False,
+                        "confirmed": True,
+                        "booking_reference": booking.get("booking_reference"),
+                    }
+        except Exception as e:
+            logger.warning(f"Razorpay status probe skipped during cancel-pending for {booking.get('booking_reference')}: {e}")
+
+    now_utc = datetime.now(timezone.utc)
+    cancelled_now = False
+    async with database_transaction() as session:
+        up_res = await booking_collection.update_one(
+            {
+                "_id": booking["_id"],
+                "booking_status": BookingStatus.PENDING.value,
+                "payment_status": PaymentStatus.PENDING.value,
+            },
+            {
+                "$set": {
+                    "booking_status": BookingStatus.CANCELLED.value,
+                    "payment_status": PaymentStatus.FAILED.value,
+                    "payment_status_display": "CANCELLED",
+                    "cancelled_at": now_utc,
+                    "cancellation_reason": "CHECKOUT_ABANDONED",
+                }
+            },
+            session=session,
+        )
+        if up_res.modified_count == 1:
+            await _restore_booking_inventory(booking, session=session)
+            cancelled_now = True
+
+    if cancelled_now:
+        try:
+            from app.core.realtime_bus import event_bus
+            await event_bus.publish(f"event:{str(booking.get('event_id', ''))}", "BOOKING_CANCELLED", {
+                "booking_reference": booking.get("booking_reference"),
+                "seats": booking.get("seats", []),
+            })
+        except Exception:
+            pass
+
+    return {
+        "status": "CANCELLED" if cancelled_now else "ALREADY_RELEASED",
+        "cancelled": True,
+        "confirmed": False,
+        "released_seats": booking.get("seats", []),
+    }
+
+
 @router.post("/{booking_id}/cancel")
 async def cancel_my_booking(booking_id: str, current_user: dict = Depends(get_current_user)):
     try:
@@ -745,11 +904,7 @@ async def cancel_my_booking(booking_id: str, current_user: dict = Depends(get_cu
         raise HTTPException(status_code=400, detail="Booking already cancelled or expired")
     
     # Restore available ticket inventory only once
-    if ObjectId.is_valid(booking.get("ticket_id")):
-        await ticket_collection.update_one(
-            {"_id": ObjectId(booking["ticket_id"])},
-            {"$inc": {"available": booking["quantity"]}}
-        )
+    await _restore_booking_inventory(booking)
 
     # If booking was confirmed, decrement registered_count on event
     if was_confirmed and ObjectId.is_valid(booking.get("event_id")):

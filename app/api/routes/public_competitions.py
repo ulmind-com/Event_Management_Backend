@@ -4,7 +4,10 @@ from bson import ObjectId
 from app.core.cache import FastCache
 from app.core.database import judge_feedback_collection, competition_collection, leaderboard_result_collection
 from app.services.competition_stage_service import CompetitionStageService
-from app.services.competition_round_service import CompetitionRoundService
+from app.services.competition_round_service import (
+    CompetitionRoundService,
+    is_public_leaderboard_enabled,
+)
 
 router = APIRouter()
 
@@ -183,11 +186,7 @@ async def public_results(comp_id: str, category: Optional[str] = Query(None)):
     if not comp:
         raise HTTPException(status_code=404, detail="Competition not found")
 
-    is_pub = bool(
-        comp.get("result_status") == "PUBLISHED"
-        or comp.get("results_published", False)
-        or comp.get("score_visible_for_public", False)
-    )
+    is_pub = is_public_leaderboard_enabled(comp)
     if not is_pub:
         raise HTTPException(status_code=403, detail="Results have not been published yet.")
         
@@ -200,11 +199,10 @@ async def public_results(comp_id: str, category: Optional[str] = Query(None)):
     
     if not snapshot:
         # Fall back to live multi-round / championship final ranking calculation
-        from app.services.competition_round_service import CompetitionRoundService
         curr_r = int(comp.get("current_round") or 1)
         total_r = len(comp.get("rounds") or [])
         target_r = total_r if total_r > 0 else curr_r
-        lb_res = await CompetitionRoundService.get_round_leaderboard(comp_id, round_number=target_r, category=category)
+        lb_res = await CompetitionRoundService.get_round_leaderboard(comp_id, round_number=target_r, category=category, public_view=True)
         return {
             "_id": f"official_{comp_id}",
             "competition_id": comp_id,
@@ -241,7 +239,7 @@ async def public_feedbacks(comp_id: str, submission_id: str):
     comp = await competition_collection.find_one({"_id": ObjectId(comp_id)})
     if not comp:
         raise HTTPException(status_code=404, detail="Competition not found")
-    if not comp.get("results_published"):
+    if not is_public_leaderboard_enabled(comp):
         raise HTTPException(status_code=403, detail="Feedbacks available after results are published.")
     
     feedbacks = await judge_feedback_collection.find({
@@ -477,7 +475,9 @@ async def get_public_round_leaderboard(
     """
     Public API: Returns the independent official or provisional leaderboard for a specific round (1st, 2nd, 3rd place).
     """
-    return await CompetitionRoundService.get_round_leaderboard(comp_id, round_number=round_number, category=category)
+    return await CompetitionRoundService.get_round_leaderboard(
+        comp_id, round_number=round_number, category=category, public_view=True
+    )
 
 @router.get("/competitions/{comp_id}/rounds/{round_number}/contestants")
 async def get_public_round_contestants(
@@ -496,7 +496,9 @@ async def _calc_provisional_leaderboard(
     round_number: Optional[int] = None
 ):
     if round_number is not None:
-        return await CompetitionRoundService.get_round_leaderboard(comp_id, round_number=round_number, category=category)
+        return await CompetitionRoundService.get_round_leaderboard(
+            comp_id, round_number=round_number, category=category, public_view=True
+        )
 
     from app.services.ranking_service import RankingService
     from app.core.database import (
@@ -518,7 +520,27 @@ async def _calc_provisional_leaderboard(
     # If rounds are configured and current_round > 1, default to round-specific calculation
     if comp.get("rounds") and len(comp.get("rounds", [])) > 1:
         curr_r = int(comp.get("current_round") or 1)
-        return await CompetitionRoundService.get_round_leaderboard(comp_id, round_number=curr_r, category=category)
+        return await CompetitionRoundService.get_round_leaderboard(
+            comp_id, round_number=curr_r, category=category, public_view=True
+        )
+
+    if not is_public_leaderboard_enabled(comp):
+        raw_cats = comp.get("categories", [])
+        all_cats: List[str] = []
+        if isinstance(raw_cats, list):
+            for c in raw_cats:
+                name = c.get("name") if isinstance(c, dict) else str(c)
+                if name and str(name).strip() and str(name).strip() not in all_cats:
+                    all_cats.append(str(name).strip())
+        return {
+            "ranking_mode": comp.get("ranking_mode") or "JUDGES_SCORE_ONLY",
+            "is_published": False,
+            "score_visible_for_public": False,
+            "category": category,
+            "categories": all_cats,
+            "leaderboard": [],
+            "category_leaderboards": {},
+        }
 
     # If officially published snapshot exists, return it
     if comp.get("result_status") == "PUBLISHED" or comp.get("results_published"):
@@ -705,15 +727,15 @@ async def _calc_provisional_leaderboard(
             x for x in final_leaderboard if (x.get("category") or "").strip().lower() == c_clean.lower()
         ])
 
-    is_score_pub = bool(comp.get("score_visible_for_public", comp.get("results_published", False)) or comp.get("result_status") == "PUBLISHED")
+    is_score_pub = is_public_leaderboard_enabled(comp)
     return {
         "ranking_mode": final_leaderboard[0]["ranking_mode"] if final_leaderboard else "UNKNOWN",
         "is_published": is_score_pub,
         "score_visible_for_public": is_score_pub,
         "category": category,
         "categories": all_cats,
-        "leaderboard": target_lb,
-        "category_leaderboards": category_leaderboards
+        "leaderboard": target_lb if is_score_pub else [],
+        "category_leaderboards": category_leaderboards if is_score_pub else {}
     }
 
 

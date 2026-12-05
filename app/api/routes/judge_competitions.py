@@ -960,10 +960,15 @@ async def submit_score(submission_id: str, req: ScoreReq, judge: dict = Depends(
     # ── WebSocket & SSE: Broadcast real-time update with live recalculated leaderboard ──
     leaderboard_data = []
     category_lbs = {}
+    is_pub = False
     try:
+        from app.core.cache import FastCache
+        FastCache.delete(f"pub_lb_{comp_id}")
         round_lb = await CompetitionRoundService.get_round_leaderboard(comp_id=comp_id, round_number=target_round)
-        leaderboard_data = round_lb.get("leaderboard", [])
-        category_lbs = round_lb.get("category_leaderboards", {})
+        is_pub = bool(round_lb.get("score_visible_for_public", False))
+        if is_pub:
+            leaderboard_data = round_lb.get("leaderboard", [])
+            category_lbs = round_lb.get("category_leaderboards", {})
     except Exception as e:
         import logging
         logging.getLogger("eventora.judge").error(f"Live round leaderboard calculation error: {e}")
@@ -976,10 +981,12 @@ async def submit_score(submission_id: str, req: ScoreReq, judge: dict = Depends(
         "participant_id": participant_email,
         "user_email": participant_email,
         "judge_email": judge["email"],
-        "total_score": total_score,
+        "total_score": total_score if is_pub else None,
         "round_number": target_round,
-        "leaderboard": leaderboard_data,
-        "category_leaderboards": category_lbs,
+        "score_visible_for_public": is_pub,
+        "is_published": is_pub,
+        "leaderboard": leaderboard_data if is_pub else [],
+        "category_leaderboards": category_lbs if is_pub else {},
         "timestamp": datetime.now(timezone.utc).isoformat()
     })
 
@@ -1129,10 +1136,15 @@ async def submit_competition_score(
     # ── WebSocket & SSE: Broadcast real-time update with live recalculated leaderboard ──
     leaderboard_data = []
     category_lbs = {}
+    is_pub = False
     try:
+        from app.core.cache import FastCache
+        FastCache.delete(f"pub_lb_{c_str}")
         round_lb = await CompetitionRoundService.get_round_leaderboard(comp_id=c_str, round_number=target_round)
-        leaderboard_data = round_lb.get("leaderboard", [])
-        category_lbs = round_lb.get("category_leaderboards", {})
+        is_pub = bool(round_lb.get("score_visible_for_public", False))
+        if is_pub:
+            leaderboard_data = round_lb.get("leaderboard", [])
+            category_lbs = round_lb.get("category_leaderboards", {})
     except Exception as e:
         import logging
         logging.getLogger("eventora.judge").error(f"Live round leaderboard calculation error: {e}")
@@ -1145,10 +1157,12 @@ async def submit_competition_score(
         "participant_id": participant_email,
         "user_email": participant_email,
         "judge_email": judge["email"],
-        "total_score": total_score,
+        "total_score": total_score if is_pub else None,
         "round_number": target_round,
-        "leaderboard": leaderboard_data,
-        "category_leaderboards": category_lbs,
+        "score_visible_for_public": is_pub,
+        "is_published": is_pub,
+        "leaderboard": leaderboard_data if is_pub else [],
+        "category_leaderboards": category_lbs if is_pub else {},
         "timestamp": datetime.now(timezone.utc).isoformat()
     })
 

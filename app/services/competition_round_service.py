@@ -34,6 +34,20 @@ from app.services.audit import log_admin_action
 logger = logging.getLogger(__name__)
 
 
+def is_public_leaderboard_enabled(comp: Optional[dict]) -> bool:
+    """
+    Authoritative visibility rule for public competition leaderboards & results:
+    When `score_visible_for_public` is explicitly set (bool), it overrides legacy flags.
+    Otherwise falls back to `results_published` / `result_status == "PUBLISHED"`.
+    """
+    if not comp:
+        return False
+    explicit = comp.get("score_visible_for_public")
+    if explicit is not None:
+        return bool(explicit)
+    return bool(comp.get("results_published", False) or comp.get("result_status") == "PUBLISHED")
+
+
 class CompetitionRoundService:
 
     @classmethod
@@ -320,7 +334,8 @@ class CompetitionRoundService:
         cls,
         comp_id: str,
         round_number: Optional[int] = None,
-        category: Optional[str] = None
+        category: Optional[str] = None,
+        public_view: bool = False,
     ) -> Dict[str, Any]:
         """
         Calculates the separate, independent leaderboard for a specific round:
@@ -530,6 +545,11 @@ class CompetitionRoundService:
                     c_item["rank"] = c_idx + 1
                     c_item["category_rank"] = c_idx + 1
 
+        is_pub = is_public_leaderboard_enabled(comp)
+        if public_view and not is_pub:
+            target_lb = []
+            category_leaderboards = {}
+
         return {
             "competition_id": c_str,
             "competition_title": comp.get("title", "Competition"),
@@ -542,8 +562,8 @@ class CompetitionRoundService:
             "total_rounds": len(rounds),
             "total_participants": len(leaderboard),
             "total_participants_in_round": len(leaderboard),
-            "is_published": bool(comp.get("score_visible_for_public", comp.get("results_published", False)) or comp.get("result_status") == "PUBLISHED"),
-            "score_visible_for_public": bool(comp.get("score_visible_for_public", comp.get("results_published", False)) or comp.get("result_status") == "PUBLISHED"),
+            "is_published": is_pub,
+            "score_visible_for_public": is_pub,
             "rounds": rounds,
             "category": category,
             "categories": all_cats,

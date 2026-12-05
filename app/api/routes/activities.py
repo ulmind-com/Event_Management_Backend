@@ -605,6 +605,8 @@ async def get_competitions(
             comp["registration_reason"] = reg_eval["reason"]
             if comp.get("audience_voting_enabled") and comp.get("voting_status") != "CLOSED":
                 comp["voting_status"] = "OPEN"
+            from app.services.competition_round_service import is_public_leaderboard_enabled
+            comp["score_visible_for_public"] = is_public_leaderboard_enabled(comp)
             enrich_competition_submission_config(comp)
             ShareService.enrich_competition(comp)
         return clean_ids(competitions)
@@ -631,7 +633,8 @@ async def get_competition_activity(comp_id: str):
         comp = enrich_competition_submission_config(comp)
         if comp.get("audience_voting_enabled") and comp.get("voting_status") != "CLOSED":
             comp["voting_status"] = "OPEN"
-        comp["score_visible_for_public"] = bool(comp.get("score_visible_for_public", comp.get("results_published", False)) or comp.get("result_status") == "PUBLISHED")
+        from app.services.competition_round_service import is_public_leaderboard_enabled
+        comp["score_visible_for_public"] = is_public_leaderboard_enabled(comp)
         ShareService.enrich_competition(comp)
         return comp
 

@@ -1,7 +1,13 @@
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from bson import ObjectId
 from app.core.websocket import ws_manager
-from app.core.database import leaderboard_result_collection, judge_score_collection
+from app.core.database import (
+    leaderboard_result_collection,
+    judge_score_collection,
+    competition_collection,
+)
 from app.services.competition_stage_service import CompetitionStageService
+from app.services.competition_round_service import is_public_leaderboard_enabled
 import logging
 
 logger = logging.getLogger(__name__)
@@ -71,19 +77,30 @@ async def websocket_public_leaderboard(websocket: WebSocket, comp_id: str):
     await ws_manager.connect(websocket, comp_id)
     
     try:
-        # Send published leaderboard or live scores
-        results = await leaderboard_result_collection.find(
-            {"competition_id": comp_id}
-        ).sort("rank", 1).to_list(length=1000)
-        
-        for r in results:
-            r["_id"] = str(r["_id"])
-        
+        c_str = str(comp_id).strip()
+        comp = None
+        if ObjectId.is_valid(c_str):
+            comp = await competition_collection.find_one({"_id": ObjectId(c_str)})
+        if not comp:
+            comp = await competition_collection.find_one({"$or": [{"_id": c_str}, {"id": c_str}]})
+
+        is_pub = is_public_leaderboard_enabled(comp)
+        results = []
+        if is_pub:
+            results = await leaderboard_result_collection.find(
+                {"competition_id": comp_id}
+            ).sort("rank", 1).to_list(length=1000)
+            for r in results:
+                r["_id"] = str(r["_id"])
+
         stage_state = await CompetitionStageService.get_public_stage_status(comp_id)
 
         await websocket.send_json({
             "event": "initial_state",
+            "type": "INITIAL_STATE",
             "competition_id": comp_id,
+            "score_visible_for_public": is_pub,
+            "is_published": is_pub,
             "leaderboard": results,
             "live_stage": stage_state
         })

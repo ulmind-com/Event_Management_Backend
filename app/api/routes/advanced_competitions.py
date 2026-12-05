@@ -173,6 +173,8 @@ async def get_competition_by_id(comp_id: str):
 
     # Enrich with explicit submission field configuration
     comp = enrich_competition_submission_config(comp)
+    from app.services.competition_round_service import is_public_leaderboard_enabled
+    comp["score_visible_for_public"] = is_public_leaderboard_enabled(comp)
     ShareService.enrich_competition(comp)
     return comp
 

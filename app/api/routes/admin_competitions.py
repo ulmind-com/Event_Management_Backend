@@ -39,6 +39,19 @@ from app.schemas.attendance import (
 )
 from app.core.websocket import ws_manager
 from app.services.cloudinary_srv import upload_image
+
+
+def _invalidate_comp_public_caches(comp_id: str) -> None:
+    """Clear short-lived public FastCache entries after admin visibility or publish changes."""
+    from app.core.cache import FastCache
+    for prefix in (
+        f"pub_lb_{comp_id}",
+        f"act_comp_{comp_id}",
+        "act_comps_",
+        f"pub_live_stage_{comp_id}",
+        f"pub_final_parts_{comp_id}",
+    ):
+        FastCache.delete(prefix)
 from app.services.audit import log_admin_action
 from app.services.competition_lifecycle import (
     evaluate_competition_registration_status,
@@ -932,11 +945,13 @@ async def publish_results(comp_id: str, admin: dict = Depends(get_current_admin)
         {"$set": {
             "result_status": "PUBLISHED",
             "results_published": True,
+            "score_visible_for_public": True,
             "results_published_at": datetime.now(timezone.utc)
         }}
     )
     if res.matched_count == 0:
         raise HTTPException(status_code=404, detail="Competition not found")
+    _invalidate_comp_public_caches(str(comp_id))
 
     # Authoritative trigger: COMPETITION_RESULT & LEADERBOARD_UPDATE
     try:
@@ -1020,6 +1035,7 @@ async def toggle_public_scores(
             }
         }
     )
+    _invalidate_comp_public_caches(str(comp_id))
     # Broadcast real-time update
     try:
         from app.core.websocket import ws_manager
@@ -3123,6 +3139,7 @@ async def reset_competition_data(
         update_set["registered_count"] = rem_count
 
     await competition_collection.update_one({"_id": comp["_id"]}, {"$set": update_set})
+    _invalidate_comp_public_caches(comp_id_str)
 
     await log_admin_action(
         admin.get("email") or "admin",

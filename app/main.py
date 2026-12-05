@@ -11,8 +11,30 @@ from app.core.config import settings
 from app.api.api import api_router
 import asyncio
 import logging
+import os
+import sentry_sdk
+from sentry_sdk.integrations.fastapi import FastApiIntegration
+from sentry_sdk.integrations.starlette import StarletteIntegration
+from sentry_sdk.integrations.logging import LoggingIntegration
 
 main_logger = logging.getLogger("eventora.main")
+
+if settings.SENTRY_DSN:
+    _is_dev = settings.SENTRY_ENVIRONMENT.lower() in ("dev", "development", "local")
+    sentry_sdk.init(
+        dsn=settings.SENTRY_DSN,
+        environment=settings.SENTRY_ENVIRONMENT,
+        release=os.getenv("RENDER_GIT_COMMIT") or os.getenv("SENTRY_RELEASE"),
+        data_collection={"user_info": True},
+        traces_sample_rate=1.0 if _is_dev else 0.1,
+        profile_session_sample_rate=1.0 if _is_dev else 0.1,
+        profile_lifecycle="trace",
+        integrations=[
+            StarletteIntegration(),
+            FastApiIntegration(),
+            LoggingIntegration(level=logging.INFO, event_level=logging.ERROR),
+        ],
+    )
 
 # Rate limiter
 limiter = Limiter(key_func=get_remote_address)
@@ -31,6 +53,8 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 async def global_all_exception_handler(request: Request, exc: Exception):
     import traceback
     main_logger.error(f"Global unhandled error on {request.url}: {exc}\n{traceback.format_exc()}")
+    if settings.SENTRY_DSN:
+        sentry_sdk.capture_exception(exc)
     origin = request.headers.get("origin") or "*"
     response = JSONResponse(
         status_code=500,

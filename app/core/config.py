@@ -83,5 +83,12 @@ class Settings:
     AADHAAR_HASH_SALT = os.getenv("AADHAAR_HASH_SALT", "eventora_kyc_salt_v1_production")
     TESSERACT_CMD = os.getenv("TESSERACT_CMD", "")
 
+    # Sentry Error, Tracing, Logs & Profiling
+    SENTRY_DSN = os.getenv(
+        "SENTRY_DSN",
+        "https://fa4ea5001c2379a264e50a4f6b800485@o4512550471401472.ingest.us.sentry.io/4512550516162560",
+    )
+    SENTRY_ENVIRONMENT = os.getenv("SENTRY_ENVIRONMENT", os.getenv("ENVIRONMENT", "production"))
+
 settings = Settings()
 

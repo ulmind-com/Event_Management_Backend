@@ -59,6 +59,7 @@ dependencies = [
     { name = "razorpay" },
     { name = "reportlab" },
     { name = "resend" },
+    { name = "sentry-sdk" },
     { name = "slowapi" },
     { name = "uvicorn" },
     { name = "webauthn" },
@@ -84,6 +85,7 @@ requires-dist = [
     { name = "razorpay", specifier = ">=2.0.1" },
     { name = "reportlab", specifier = ">=5.0.1" },
     { name = "resend", specifier = ">=2.49.1" },
+    { name = "sentry-sdk", specifier = ">=3.0.2" },
     { name = "slowapi", specifier = ">=0.1.10" },
     { name = "uvicorn", specifier = ">=0.54.0" },
     { name = "webauthn", specifier = ">=2.0.0" },
@@ -1494,6 +1496,19 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/2a/1f/a4bd71c41da6146b439cd85287bc186dd3183fabd915c89dac85f53cfb79/resend-2.50.1.tar.gz", hash = "sha256:d04a2ee103fb795093632d85ce2223610af208eb1b11905a37d3db86da2f18e8", size = 86293, upload-time = "2026-10-29T15:53:15.951Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/9c/67/cf6b73bad38ba743a00e0efa9103766bd9c0be8f1510b230dba85105addf/resend-2.50.1-py2.py3-none-any.whl", hash = "sha256:0e93a115a5b13a5db77c6c36ba59d9e298a122470ebea3f9ad921eb1d13f257f", size = 126258, upload-time = "2026-10-29T15:53:14.325Z" },
+]
+
+[[package]]
+name = "sentry-sdk"
+version = "3.0.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "certifi" },
+    { name = "urllib3" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/63/94/c83bcad2118a98b6d4c2dd095323a5cc464f773531bbdc8daf4e8fbb3439/sentry_sdk-3.0.2.tar.gz", hash = "sha256:373f0a15aec8faccfac73bc5e2936224b3ed0802d4316065d418ff3898b9a2da", size = 894198, upload-time = "2026-11-30T08:53:53.106Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d1/4e/05c3d8e8df0d0b272ad6ee8ce2465ec7f4cae3bc6124151ff5771d353d6f/sentry_sdk-3.0.2-py3-none-any.whl", hash = "sha256:28d9a54cfd3a278618ebb883c1eb93957505f0688d4c15c8ffc9c56ec3bc7c19", size = 477926, upload-time = "2026-11-30T08:53:52.039Z" },
 ]
 
 [[package]]

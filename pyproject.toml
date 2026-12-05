@@ -29,6 +29,7 @@ dependencies = [
     "uvicorn>=0.54.0",
     "websockets>=17.2",
     "webauthn>=2.0.0",
+    "sentry-sdk>=3.0.2",
 ]
 
 [project.scripts]

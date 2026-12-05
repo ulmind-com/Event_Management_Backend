@@ -262,7 +262,7 @@
       },
       "targets": [
         {
-          "expr": "topk(10, sum by (client_ip) (last_over_time(uti_client_ip_requests_5m[2m])))",
+          "expr": "topk(10, sum by (client_ip) (last_over_time(uti_client_ip_requests_5m_ratio[2m])))",
           "legendFormat": "{{client_ip}}",
           "refId": "A"
         }
@@ -291,7 +291,7 @@
       },
       "targets": [
         {
-          "expr": "topk(10, sum by (client_ip) (last_over_time(uti_client_ip_requests_5m{status_class=~\"4xx|5xx\"}[2m])) > 0)",
+          "expr": "topk(10, sum by (client_ip) (last_over_time(uti_client_ip_requests_5m_ratio{status_class=~\"4xx|5xx\"}[2m])) > 0)",
           "legendFormat": "{{client_ip}}",
           "refId": "A"
         }
@@ -316,7 +316,7 @@
       },
       "targets": [
         {
-          "expr": "topk(8, sum by (client_ip) (last_over_time(uti_client_ip_requests_5m[2m])) / 300)",
+          "expr": "topk(8, sum by (client_ip) (last_over_time(uti_client_ip_requests_5m_ratio[2m])) / 300)",
           "legendFormat": "{{client_ip}}",
           "refId": "A"
         }
@@ -441,7 +441,7 @@
       },
       "targets": [
         {
-          "expr": "{service_name=\"uti-backend\"} | level=~\"$log_level\"",
+          "expr": "{service_name=\"uti-backend\"} | detected_level=~\"$log_level\"",
           "refId": "A"
         }
       ],

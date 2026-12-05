@@ -20,4 +20,3 @@ __pycache__/
 .vscode/
 firebase_service_account.json
 *.json.secret
-uv.lock

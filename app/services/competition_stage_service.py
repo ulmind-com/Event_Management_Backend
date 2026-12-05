@@ -102,7 +102,11 @@ class CompetitionStageService:
         media_files: List[Dict[str, Any]] = []
         seen_urls = set()
 
-        audio_exts = (".mp3", ".wav", ".aac", ".ogg", ".m4a", ".flac", ".opus", "/audio/")
+        audio_exts = (
+            ".mp3", ".wav", ".wave", ".aac", ".ogg", ".oga", ".m4a", ".flac",
+            ".opus", ".amr", ".awb", ".wma", ".aiff", ".aif", ".caf", ".3gp",
+            ".weba", ".mka", "/audio/",
+        )
         audio_keywords = ("audio", "song", "track", "music", "sound", "vocal", "bgm")
 
         def _add_media(label: str, raw_val: Any) -> None:

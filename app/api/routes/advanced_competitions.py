@@ -22,13 +22,14 @@ from app.core.transactions import database_transaction
 from app.services.payment_reconciliation import PaymentReconciliationService
 from datetime import datetime, timezone, date
 from typing import Optional, Any, Dict, List
+import asyncio
 import uuid
 import os
 import json
 import re
 
-from app.services.audio_validator import AudioValidator, VIDEO_EXTENSIONS
-from app.services.cloudinary_srv import upload_image
+from app.services.audio_validator import AudioValidator, ALLOWED_AUDIO_EXTENSIONS, STRICT_VIDEO_EXTENSIONS, VIDEO_EXTENSIONS
+from app.services.cloudinary_srv import upload_image, upload_audio
 from app.core.profile_lifecycle import check_profile_completion, assert_dob_modification_allowed
 from app.services.competition_lifecycle import (
     assert_registration_allowed,
@@ -1076,33 +1077,44 @@ async def submit_files(
             elif is_audio_field:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Audio field '{field_name}' requires an MP3 audio file (.mp3) upload, not a link."
+                    detail=f"Audio field '{field_name}' requires an audio/music file upload, not a link."
                 )
             else:
                 uploaded_urls[norm_field_name] = link_url
                 continue
 
         # 2. It is a binary file upload.
-        # Check if user tried to upload a direct video file:
+        # Check if user tried to upload a direct video file (allow audio-only WhatsApp .opus/.ogg/.3gp/.webm when targeting audio):
         filename_lower = (file_obj.filename or "").lower()
         file_ext = os.path.splitext(filename_lower)[1]
         ct = (file_obj.content_type or "").lower()
 
-        if file_ext in VIDEO_EXTENSIONS or ct.startswith("video/"):
+        is_audio_candidate = (
+            file_ext in ALLOWED_AUDIO_EXTENSIONS
+            or ct.startswith("audio/")
+            or ct == "application/ogg"
+            or is_audio_field
+        )
+
+        is_disallowed_video = (
+            file_ext in STRICT_VIDEO_EXTENSIONS
+            or (file_ext in VIDEO_EXTENSIONS and not is_audio_candidate)
+            or (ct.startswith("video/") and not is_audio_candidate and not ct.startswith("video/ogg"))
+        )
+        if is_disallowed_video:
             raise HTTPException(
                 status_code=400,
                 detail=f"Direct video file uploads are not supported for '{field_name}'. Please provide a YouTube link instead."
             )
 
         # 3. Audio upload verification
-        is_audio_candidate = file_ext == ".mp3" or ct.startswith("audio/") or is_audio_field
         if is_audio_field or (is_audio_candidate and not allow_file):
             if not allow_audio:
                 raise HTTPException(
                     status_code=400,
                     detail=f"Audio uploads are not allowed for this competition."
                 )
-            await AudioValidator.validate_mp3_file(file_obj, field_name)
+            await AudioValidator.validate_audio_file(file_obj, field_name)
         else:
             # 4. General file upload verification
             if not allow_file:
@@ -1111,7 +1123,7 @@ async def submit_files(
                     detail=f"File uploads are not allowed for this competition."
                 )
 
-        # 5. Stream to Cloudinary (for MP3 audio files or other allowed attachments like images/docs)
+        # 5. Stream to Cloudinary (transcode uploaded audio/music to universal MP3 for Admin/Stage playback)
         await file_obj.seek(0)
         file_bytes = await file_obj.read()
         if not file_bytes:
@@ -1120,11 +1132,20 @@ async def submit_files(
                 detail=f"Uploaded file for '{field_name}' is empty."
             )
 
-        cloud_url = upload_image(
-            file_bytes,
-            folder="eventora/submissions",
-            filename=file_obj.filename,
-        )
+        if is_audio_field or is_audio_candidate:
+            cloud_url = await asyncio.to_thread(
+                upload_audio,
+                file_bytes,
+                folder="eventora/submissions",
+                filename=file_obj.filename,
+            )
+        else:
+            cloud_url = await asyncio.to_thread(
+                upload_image,
+                file_bytes,
+                folder="eventora/submissions",
+                filename=file_obj.filename,
+            )
         if not cloud_url:
             raise HTTPException(
                 status_code=500,

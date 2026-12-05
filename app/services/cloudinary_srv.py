@@ -138,3 +138,66 @@ def upload_image(
 
     return None
 
+
+def upload_audio(
+    file_data: Any,
+    folder: str = "eventora/submissions",
+    filename: Optional[str] = None,
+) -> Optional[str]:
+    """
+    Upload any audio/music file (MP3, WAV, M4A, AAC, OGG, OPUS, WhatsApp Audio, AMR, FLAC, WMA)
+    to Cloudinary and transcode to universal MP3 (`format="mp3"`, `audio_codec="mp3"`) so every
+    browser (macOS Safari, iOS Safari, Chrome, Android) plays it seamlessly in `<audio>` controls.
+    Falls back safely if transcoding is unavailable for an exotic codec.
+    """
+    if not settings.CLOUDINARY_CLOUD_NAME or not settings.CLOUDINARY_API_KEY:
+        logger.error("Cloudinary credentials not configured in settings.")
+        return None
+
+    clean_filename = os.path.basename(filename) if filename else None
+    base_options: dict[str, Any] = {
+        "folder": folder,
+        "resource_type": "video",
+    }
+    if clean_filename:
+        base_options["use_filename"] = True
+        base_options["unique_filename"] = True
+        base_options["filename_override"] = clean_filename
+
+    # Strategy 1: Transcode uploaded audio (WhatsApp .opus/.ogg/.aac/.m4a/.amr/etc.) into universal MP3
+    try:
+        if hasattr(file_data, "seek"):
+            try:
+                file_data.seek(0)
+            except Exception:
+                pass
+        transcode_opts = {
+            **base_options,
+            "format": "mp3",
+            "audio_codec": "mp3",
+        }
+        response = cloudinary.uploader.upload(file_data, **transcode_opts)
+        secure_url = response.get("secure_url")
+        if secure_url and is_valid_cloudinary_url(secure_url):
+            logger.info(f"Audio uploaded & normalized to MP3 on Cloudinary: {secure_url}")
+            return secure_url
+    except Exception as exc:
+        logger.warning(f"Cloudinary MP3 normalization skipped ({exc}); retrying native video/audio upload...")
+
+    # Strategy 2: Native video/audio resource upload without forced transcode
+    try:
+        if hasattr(file_data, "seek"):
+            try:
+                file_data.seek(0)
+            except Exception:
+                pass
+        response = cloudinary.uploader.upload(file_data, **base_options)
+        secure_url = response.get("secure_url")
+        if secure_url and is_valid_cloudinary_url(secure_url):
+            return secure_url
+    except Exception as exc:
+        logger.warning(f"Cloudinary native audio upload failed ({exc}); falling back to raw storage...")
+
+    # Strategy 3: Ultimate fallback to raw storage
+    return upload_image(file_data, folder=folder, resource_type="raw", filename=filename)
+

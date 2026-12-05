@@ -3,14 +3,66 @@ import re
 from typing import Optional, Tuple
 from fastapi import HTTPException, UploadFile
 
-ALLOWED_MP3_EXTENSIONS = {".mp3"}
+ALLOWED_AUDIO_EXTENSIONS = {
+    ".mp3",
+    ".wav",
+    ".wave",
+    ".m4a",
+    ".aac",
+    ".ogg",
+    ".oga",
+    ".opus",
+    ".flac",
+    ".wma",
+    ".amr",
+    ".awb",
+    ".aiff",
+    ".aif",
+    ".caf",
+    ".3gp",
+    ".3gpp",
+    ".webm",
+    ".weba",
+    ".mka",
+    ".mpga",
+    ".mp2",
+    ".mid",
+    ".midi",
+}
 
-ALLOWED_MP3_MIMES = {
+# Kept as alias for any legacy callers importing ALLOWED_MP3_EXTENSIONS
+ALLOWED_MP3_EXTENSIONS = ALLOWED_AUDIO_EXTENSIONS
+
+ALLOWED_AUDIO_MIMES = {
     "audio/mpeg",
     "audio/mp3",
     "audio/x-mpeg",
     "audio/x-mp3",
-    "application/octet-stream",  # Fallback for systems that treat mp3 as octet-stream
+    "audio/wav",
+    "audio/x-wav",
+    "audio/wave",
+    "audio/vnd.wave",
+    "audio/mp4",
+    "audio/x-m4a",
+    "audio/m4a",
+    "audio/aac",
+    "audio/x-aac",
+    "audio/ogg",
+    "audio/opus",
+    "audio/vorbis",
+    "audio/flac",
+    "audio/x-flac",
+    "audio/amr",
+    "audio/amr-wb",
+    "audio/3gpp",
+    "audio/webm",
+    "audio/x-ms-wma",
+    "audio/aiff",
+    "audio/x-aiff",
+    "audio/caf",
+    "audio/x-caf",
+    "application/ogg",
+    "application/octet-stream",  # WhatsApp / mobile file pickers often emit octet-stream for .opus/.amr
 }
 
 YOUTUBE_REGEX = re.compile(
@@ -35,17 +87,18 @@ FORBIDDEN_BINARY_SIGNATURES = [
     (b"PK\x03\x04", "ZIP or Office archive"),
 ]
 
-VIDEO_EXTENSIONS = {
+# Pure video containers (WhatsApp audio recordings may arrive as .3gp/.webm/.ogg so those are permitted for audio fields)
+STRICT_VIDEO_EXTENSIONS = {
     ".mp4",
     ".mov",
     ".avi",
     ".mkv",
-    ".webm",
     ".flv",
     ".wmv",
     ".m4v",
-    ".3gp",
 }
+
+VIDEO_EXTENSIONS = STRICT_VIDEO_EXTENSIONS | {".webm", ".3gp"}
 
 
 class AudioValidator:
@@ -104,33 +157,38 @@ class AudioValidator:
         return None
 
     @classmethod
-    async def validate_mp3_file(cls, file_obj: UploadFile, field_name: str) -> None:
+    async def validate_audio_file(cls, file_obj: UploadFile, field_name: str) -> None:
         """
-        Validates that the uploaded file is strictly an MP3 audio file:
-        1. Checks extension against .mp3.
-        2. Checks MIME type against audio/mpeg.
-        3. Inspects binary magic bytes for ID3 tag or MPEG sync header.
+        Validates that the uploaded file is a genuine audio/music recording
+        (MP3, WAV, M4A, AAC, OGG, OPUS, WhatsApp Audio, FLAC, AMR, WMA, AIFF, etc.):
+        1. Checks extension or audio MIME type (handling mobile octet-stream cleanly).
+        2. Rejects non-audio binary signatures (PDF, PNG, JPG, ZIP, EXE, AVI, WEBP).
         """
         filename = file_obj.filename or ""
         ext = os.path.splitext(filename)[1].lower()
+        ct = (file_obj.content_type or "").lower()
 
-        if ext != ".mp3":
+        is_allowed_ext = ext in ALLOWED_AUDIO_EXTENSIONS
+        is_allowed_mime = (
+            ct.startswith("audio/")
+            or ct in ALLOWED_AUDIO_MIMES
+            or (ct in ("video/ogg", "video/3gpp", "video/webm") and is_allowed_ext)
+        )
+
+        if not (is_allowed_ext or (not ext and ct.startswith("audio/"))):
             raise HTTPException(
                 status_code=400,
                 detail=(
-                    f"Invalid file type '{ext or 'unknown'}' for '{field_name}'. "
-                    f"Only MP3 audio files (.mp3) are permitted for audio submissions."
+                    f"Unsupported file '{ext or 'unknown'}' for '{field_name}'. "
+                    f"Please upload an audio or music file (MP3, WAV, M4A, AAC, OGG, OPUS, WhatsApp Audio, FLAC, AMR, etc.)."
                 ),
             )
 
-        # Check content type if specified
-        if file_obj.content_type:
-            ct = file_obj.content_type.lower()
-            if ct not in ALLOWED_MP3_MIMES and not ct.startswith("audio/"):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Invalid content type '{file_obj.content_type}' for '{field_name}'. Expected an MP3 audio file.",
-                )
+        if ct and not is_allowed_mime:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid content type '{file_obj.content_type}' for '{field_name}'. Expected an audio file.",
+            )
 
         # Read first 512 bytes for magic byte verification
         header = await file_obj.read(512)
@@ -147,34 +205,17 @@ class AudioValidator:
             if header.startswith(sig):
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Uploaded file for '{field_name}' is a {label}, not a supported MP3 audio file.",
+                    detail=f"Uploaded file for '{field_name}' is a {label}, not an audio file.",
                 )
 
-        # Reject RIFF WAV / AVI / WEBP
-        if header.startswith(b"RIFF"):
+        # Reject RIFF AVI / WEBP while allowing RIFF WAVE (.wav)
+        if header.startswith(b"RIFF") and len(header) >= 12 and header[8:12] in (b"AVI ", b"WEBP"):
             raise HTTPException(
                 status_code=400,
-                detail=f"Uploaded file for '{field_name}' is a RIFF container (WAV/AVI), not an MP3 audio file. Only .mp3 is permitted.",
-            )
-
-        # Reject MP4 / M4A / MOV video/audio container
-        if len(header) >= 8 and header[4:8] == b"ftyp":
-            raise HTTPException(
-                status_code=400,
-                detail=f"Uploaded file for '{field_name}' is an MP4/M4A container, not an MP3 audio file. Only .mp3 is permitted.",
-            )
-
-        # Verify MP3 Header: Starts with ID3v2 tag or MPEG audio frame sync byte (0xFF)
-        has_id3 = header.startswith(b"ID3") or b"ID3" in header[:64]
-        has_mpeg_sync = len(header) >= 2 and header[0] == 0xFF and (header[1] & 0xE0) == 0xE0
-
-        if not (has_id3 or has_mpeg_sync):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Uploaded file for '{field_name}' does not contain valid MP3 audio stream headers.",
+                detail=f"Uploaded file for '{field_name}' is a video/image container, not an audio file.",
             )
 
     @classmethod
-    async def validate_audio_file(cls, file_obj: UploadFile, field_name: str) -> None:
-        """Backward-compatible alias for validate_mp3_file."""
-        await cls.validate_mp3_file(file_obj, field_name)
+    async def validate_mp3_file(cls, file_obj: UploadFile, field_name: str) -> None:
+        """Backward-compatible alias that validates any supported audio/music format."""
+        await cls.validate_audio_file(file_obj, field_name)

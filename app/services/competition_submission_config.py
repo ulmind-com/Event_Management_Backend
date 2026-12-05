@@ -161,11 +161,11 @@ def normalize_submission_settings(data: Dict[str, Any], is_update: bool = False)
         if a_enabled:
             final_fields.append({
                 "name": "audio_file",
-                "label": "MP3 Audio Upload",
+                "label": "Audio / Music Upload",
                 "type": FieldType.AUDIO.value,
-                "description": "Upload an MP3 audio file (.mp3) only",
+                "description": "Upload any music or audio file (MP3, WAV, M4A, AAC, OGG, OPUS, WhatsApp Audio, etc.)",
                 "required": True,
-                "allowed_formats": ["mp3"],
+                "allowed_formats": ["mp3", "wav", "m4a", "aac", "ogg", "opus", "flac", "amr", "wma", "aiff"],
                 "max_size_mb": 20.0,
                 "display_order": order
             })

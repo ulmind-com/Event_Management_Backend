@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Query, UploadFile, File, Form, Body
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
+import asyncio
 import re
 import json
 from bson import ObjectId
@@ -28,6 +29,7 @@ from app.schemas.competition import (
     CompetitionUpdateReq,
     StagePerformerSetReq,
     StageOrderUpdateReq,
+    SubmissionStatus,
     parse_age_limit,
 )
 from app.schemas.attendance import (
@@ -38,7 +40,8 @@ from app.schemas.attendance import (
     CompetitionAttendanceDashboardResponse,
 )
 from app.core.websocket import ws_manager
-from app.services.cloudinary_srv import upload_image
+from app.services.cloudinary_srv import upload_image, upload_audio
+from app.services.audio_validator import AudioValidator
 
 
 def _invalidate_comp_public_caches(comp_id: str) -> None:
@@ -2125,6 +2128,254 @@ async def confirm_participant_payment(
         "status": "CONFIRMED",
         "payment_status": "PAID",
         "payment_verified_at": now_iso
+    }
+
+
+_AUDIO_KEY_HINTS = ("audio", "music", "track", "song", "soundtrack", "beat")
+_AUDIO_URL_EXTS = (".mp3", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wma", ".amr", ".webm", ".3gp", ".caf", ".aiff")
+
+
+def _is_audio_submission_entry(field_key: str, value: Any, prev_audio_url: Optional[str]) -> bool:
+    if prev_audio_url and str(value).strip() == str(prev_audio_url).strip():
+        return True
+    val_low = str(value or "").strip().lower().split("?")[0]
+    if any(val_low.endswith(ext) for ext in _AUDIO_URL_EXTS):
+        return True
+    key_low = str(field_key or "").strip().lower()
+    if any(hint in key_low for hint in _AUDIO_KEY_HINTS):
+        return True
+    return False
+
+
+@router.post("/{comp_id}/participants/{reg_id}/upload-music")
+@router.patch("/{comp_id}/participants/{reg_id}/upload-music")
+async def admin_upload_participant_music(
+    comp_id: str,
+    reg_id: str,
+    file: UploadFile = File(...),
+    field_name: Optional[str] = Form(None),
+    admin: dict = Depends(get_current_admin),
+):
+    """
+    Super Admin endpoint: Uploads or replaces an individual participant's music/audio track
+    for a competition (e.g. audio received via WhatsApp after Cash/skipped upload).
+    Automatically validates and transcodes WhatsApp/phone audio formats to playable MP3.
+    """
+    c_oid = safe_object_id(comp_id)
+    comp = None
+    if c_oid:
+        comp = await competition_collection.find_one({"_id": c_oid})
+    if not comp:
+        comp = await competition_collection.find_one({"$or": [{"_id": str(comp_id)}, {"id": str(comp_id)}]})
+    if not comp:
+        raise HTTPException(status_code=404, detail="Competition not found")
+
+    c_str = str(comp["_id"])
+    comp_matches: List[Any] = [c_str, str(comp_id)]
+    if ObjectId.is_valid(c_str):
+        comp_matches.append(ObjectId(c_str))
+    comp_matches = list({str(x): x for x in comp_matches}.values())
+
+    r_oid = safe_object_id(reg_id)
+    reg_id_variants: List[Any] = [str(reg_id)]
+    if r_oid:
+        reg_id_variants.append(r_oid)
+
+    reg = await competition_registration_collection.find_one({
+        "_id": {"$in": reg_id_variants},
+        "competition_id": {"$in": comp_matches},
+    })
+    is_legacy_reg = False
+    if not reg:
+        reg = await registration_collection.find_one({
+            "_id": {"$in": reg_id_variants},
+            "$or": [{"activity_id": {"$in": comp_matches}}, {"competition_id": {"$in": comp_matches}}],
+        })
+        is_legacy_reg = bool(reg)
+    if not reg:
+        raise HTTPException(status_code=404, detail="Participant registration not found")
+
+    user_email = (reg.get("user_email") or reg.get("email") or "").strip()
+    if not user_email:
+        raise HTTPException(status_code=400, detail="Participant email is missing on registration")
+
+    # Resolve target audio field name from competition config or default
+    target_field = (field_name or "").strip()
+    if not target_field:
+        enriched_comp = enrich_competition_submission_config(dict(comp))
+        for f in enriched_comp.get("dynamic_submission_fields") or []:
+            if isinstance(f, dict) and str(f.get("type") or "").upper() == "AUDIO" and f.get("name"):
+                target_field = str(f["name"]).strip()
+                break
+    if not target_field:
+        target_field = "Audition Audio Track"
+
+    await AudioValidator.validate_audio_file(file, target_field)
+    await file.seek(0)
+    file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
+
+    cloud_url = await asyncio.to_thread(
+        upload_audio,
+        file_bytes,
+        folder="eventora/submissions",
+        filename=file.filename,
+    )
+    if not cloud_url:
+        raise HTTPException(status_code=500, detail="Failed to upload audio file to cloud storage.")
+
+    existing_candidates = await competition_submission_collection.find({
+        "competition_id": {"$in": comp_matches},
+        "user_email": {"$regex": f"^{re.escape(user_email)}$", "$options": "i"},
+    }).to_list(length=20)
+    existing_sub = None
+    for candidate in existing_candidates:
+        existing_sub = CompetitionStageService._merge_best_submission(existing_sub, candidate)
+
+    now_utc = datetime.now(timezone.utc)
+    sub_category = reg.get("category") or comp.get("category") or "General"
+    sub_dob = reg.get("date_of_birth") or reg.get("dob")
+    sub_age = reg.get("age")
+    admin_actor = admin.get("email") or admin.get("name") or "admin"
+
+    is_replace = False
+    if existing_sub:
+        prev_files = existing_sub.get("files") if isinstance(existing_sub.get("files"), dict) else {}
+        prev_audio_url = existing_sub.get("audio_url")
+        is_replace = bool(prev_audio_url) or any(
+            _is_audio_submission_entry(k, v, prev_audio_url) for k, v in prev_files.items()
+        )
+        merged_files = {
+            k: v
+            for k, v in prev_files.items()
+            if not _is_audio_submission_entry(k, v, prev_audio_url)
+        }
+        merged_files[target_field] = cloud_url
+    else:
+        merged_files = {target_field: cloud_url}
+
+    media_meta = CompetitionStageService._extract_submission_media({"files": merged_files})
+    primary_audio_url = media_meta.get("audio_url") or cloud_url
+    primary_sub_url = media_meta.get("submission_url") or cloud_url
+
+    if existing_sub:
+        keep_status = existing_sub.get("status") if existing_sub.get("status") in ("APPROVED", "Scored") else SubmissionStatus.SUBMITTED.value
+        await competition_submission_collection.update_one(
+            {"_id": existing_sub["_id"]},
+            {
+                "$set": {
+                    "competition_id": c_str,
+                    "user_email": user_email,
+                    "files": merged_files,
+                    "audio_url": primary_audio_url,
+                    "submission_url": primary_sub_url,
+                    "media_url": primary_sub_url,
+                    "category": existing_sub.get("category") or sub_category,
+                    "status": keep_status,
+                    "uploaded_by_admin": admin_actor,
+                    "updated_at": now_utc,
+                }
+            },
+        )
+        sub_id = str(existing_sub["_id"])
+    else:
+        doc = {
+            "competition_id": c_str,
+            "user_email": user_email,
+            "user_name": reg.get("user_name") or reg.get("participant_name") or reg.get("name"),
+            "category": sub_category,
+            "date_of_birth": sub_dob,
+            "age": sub_age,
+            "files": merged_files,
+            "audio_url": primary_audio_url,
+            "submission_url": primary_sub_url,
+            "media_url": primary_sub_url,
+            "status": SubmissionStatus.SUBMITTED.value,
+            "uploaded_by_admin": admin_actor,
+            "submitted_at": now_utc,
+            "updated_at": now_utc,
+        }
+        res = await competition_submission_collection.insert_one(doc)
+        sub_id = str(res.inserted_id)
+
+    # Synchronize registration document & live stage performer if currently on stage
+    target_reg_col = registration_collection if is_legacy_reg else competition_registration_collection
+    await target_reg_col.update_one(
+        {"_id": reg["_id"]},
+        {
+            "$set": {
+                "submission_id": sub_id,
+                "submission_url": primary_sub_url,
+                "audio_url": primary_audio_url,
+                "updated_at": now_utc,
+            }
+        },
+    )
+    try:
+        live_curr = (comp.get("live_stage") or {}).get("current_performer") or {}
+        if (live_curr.get("user_email") or "").strip().lower() == user_email.lower():
+            await competition_collection.update_one(
+                {"_id": comp["_id"]},
+                {
+                    "$set": {
+                        "live_stage.current_performer.submission_id": sub_id,
+                        "live_stage.current_performer.files": merged_files,
+                        "live_stage.current_performer.media_files": media_meta.get("media_files", []),
+                        "live_stage.current_performer.submission_url": primary_sub_url,
+                        "live_stage.current_performer.audio_url": primary_audio_url,
+                    }
+                },
+            )
+    except Exception:
+        pass
+
+    _invalidate_comp_public_caches(c_str)
+    await log_admin_action(
+        admin_actor,
+        "upload_participant_music",
+        "competition_submission",
+        sub_id,
+        metadata={
+            "competition_id": c_str,
+            "registration_id": str(reg["_id"]),
+            "participant_email": user_email,
+            "is_replace": is_replace,
+            "filename": file.filename,
+        },
+    )
+    try:
+        await ws_manager.broadcast_to_competition(
+            c_str,
+            {
+                "event": "submission_updated",
+                "type": "SUBMISSION_UPDATED",
+                "competition_id": c_str,
+                "registration_id": str(reg["_id"]),
+                "submission_id": sub_id,
+                "user_email": user_email,
+                "audio_url": primary_audio_url,
+                "submission_url": primary_sub_url,
+                "timestamp": now_utc.isoformat(),
+            },
+        )
+    except Exception:
+        pass
+
+    return {
+        "success": True,
+        "is_replace": is_replace,
+        "message": (
+            "Participant music replaced and converted for playback."
+            if is_replace
+            else "Participant music uploaded and converted for playback."
+        ),
+        "registration_id": str(reg["_id"]),
+        "submission_id": sub_id,
+        "field_name": target_field,
+        "files": merged_files,
+        "audio_url": primary_audio_url,
+        "submission_url": primary_sub_url,
     }
 
 

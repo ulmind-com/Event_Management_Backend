@@ -77,6 +77,15 @@ app.add_middleware(
 
 app.include_router(api_router, prefix="/api")
 
+from app.core.telemetry import setup_grafana_telemetry
+setup_grafana_telemetry(
+    app=app,
+    otlp_endpoint=settings.GRAFANA_OTLP_ENDPOINT,
+    otlp_auth_header=settings.GRAFANA_OTLP_AUTH_HEADER,
+    service_name="uti-backend",
+    environment=settings.SENTRY_ENVIRONMENT,
+)
+
 @app.get("/", tags=["root"])
 def root():
     return {"message": "Upgrade Talents India API is running", "docs": "/docs"}

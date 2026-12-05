@@ -90,5 +90,9 @@ class Settings:
     )
     SENTRY_ENVIRONMENT = os.getenv("SENTRY_ENVIRONMENT", os.getenv("ENVIRONMENT", "production"))
 
+    # Grafana Cloud OpenTelemetry (OTLP/HTTP -> Render APM Dashboard)
+    GRAFANA_OTLP_ENDPOINT = os.getenv("GRAFANA_OTLP_ENDPOINT", "")
+    GRAFANA_OTLP_AUTH_HEADER = os.getenv("GRAFANA_OTLP_AUTH_HEADER", "")
+
 settings = Settings()
 

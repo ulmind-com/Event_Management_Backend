@@ -4,6 +4,7 @@ import logging
 from typing import Any, Optional
 import cloudinary
 import cloudinary.uploader
+import cloudinary.utils
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
@@ -187,7 +188,26 @@ def upload_audio(
     except Exception as exc:
         logger.warning(f"Cloudinary MP3 normalization skipped ({exc}); retrying native video/audio upload...")
 
-    # Strategy 2: Native video/audio resource upload without forced transcode
+    # Strategy 1b: Transcode to MP3 without explicit audio_codec constraint (for exotic MPEG/video streams)
+    try:
+        if hasattr(stream, "seek"):
+            try:
+                stream.seek(0)
+            except Exception:
+                pass
+        transcode_fallback_opts = {
+            **base_options,
+            "format": "mp3",
+        }
+        response = cloudinary.uploader.upload(stream, **transcode_fallback_opts)
+        secure_url = response.get("secure_url")
+        if secure_url and is_valid_cloudinary_url(secure_url):
+            logger.info(f"Audio/video normalized to MP3 via format=mp3 on Cloudinary: {secure_url}")
+            return secure_url
+    except Exception as exc:
+        logger.warning(f"Cloudinary format=mp3 fallback skipped ({exc}); retrying native video/audio upload...")
+
+    # Strategy 2: Native video/audio resource upload with derived MP3 delivery URL
     try:
         if hasattr(stream, "seek"):
             try:
@@ -195,6 +215,18 @@ def upload_audio(
             except Exception:
                 pass
         response = cloudinary.uploader.upload(stream, **base_options)
+        public_id = response.get("public_id")
+        if public_id:
+            mp3_url, _ = cloudinary.utils.cloudinary_url(
+                public_id,
+                resource_type="video",
+                format="mp3",
+                audio_codec="mp3",
+                secure=True,
+            )
+            if mp3_url and is_valid_cloudinary_url(mp3_url):
+                logger.info(f"Derived playable MP3 URL from native Cloudinary upload: {mp3_url}")
+                return mp3_url
         secure_url = response.get("secure_url")
         if secure_url and is_valid_cloudinary_url(secure_url):
             return secure_url

@@ -1097,11 +1097,17 @@ async def submit_files(
             or ct == "application/ogg"
             or is_audio_field
         )
+        is_convertible_video_for_audio = is_audio_field and (
+            file_ext in VIDEO_EXTENSIONS or ct.startswith("video/")
+        )
 
         is_disallowed_video = (
-            file_ext in STRICT_VIDEO_EXTENSIONS
-            or (file_ext in VIDEO_EXTENSIONS and not is_audio_candidate)
-            or (ct.startswith("video/") and not is_audio_candidate and not ct.startswith("video/ogg"))
+            not is_convertible_video_for_audio
+            and (
+                file_ext in STRICT_VIDEO_EXTENSIONS
+                or (file_ext in VIDEO_EXTENSIONS and not is_audio_candidate)
+                or (ct.startswith("video/") and not is_audio_candidate and not ct.startswith("video/ogg"))
+            )
         )
         if is_disallowed_video:
             raise HTTPException(
@@ -1109,14 +1115,14 @@ async def submit_files(
                 detail=f"Direct video file uploads are not supported for '{field_name}'. Please provide a YouTube link instead."
             )
 
-        # 3. Audio upload verification
-        if is_audio_field or (is_audio_candidate and not allow_file):
+        # 3. Audio upload verification (also accepts video/MPEG files and converts to MP3)
+        if is_audio_field or is_convertible_video_for_audio or (is_audio_candidate and not allow_file):
             if not allow_audio:
                 raise HTTPException(
                     status_code=400,
                     detail=f"Audio uploads are not allowed for this competition."
                 )
-            await AudioValidator.validate_audio_file(file_obj, field_name)
+            await AudioValidator.validate_audio_file(file_obj, field_name, allow_video_to_audio=True)
         else:
             # 4. General file upload verification
             if not allow_file:

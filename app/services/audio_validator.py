@@ -97,7 +97,7 @@ FORBIDDEN_BINARY_SIGNATURES = [
     (b"PK\x03\x04", "ZIP or Office archive"),
 ]
 
-# Pure video containers (WhatsApp audio recordings may arrive as .3gp/.webm/.ogg so those are permitted for audio fields)
+# Pure video / multimedia containers (accepted when converting uploaded video tracks into audio/MP3)
 STRICT_VIDEO_EXTENSIONS = {
     ".mp4",
     ".mov",
@@ -106,9 +106,36 @@ STRICT_VIDEO_EXTENSIONS = {
     ".flv",
     ".wmv",
     ".m4v",
+    ".mpeg",
+    ".mpg",
+    ".mpe",
+    ".mpv",
+    ".m2v",
+    ".ts",
+    ".mts",
+    ".m2ts",
+    ".vob",
+    ".ogv",
+    ".3g2",
 }
 
-VIDEO_EXTENSIONS = STRICT_VIDEO_EXTENSIONS | {".webm", ".3gp"}
+VIDEO_EXTENSIONS = STRICT_VIDEO_EXTENSIONS | {".webm", ".3gp", ".3gpp"}
+
+CONVERTIBLE_VIDEO_MIMES = {
+    "video/mpeg",
+    "video/mp4",
+    "video/quicktime",
+    "video/x-msvideo",
+    "video/x-matroska",
+    "video/webm",
+    "video/3gpp",
+    "video/3gpp2",
+    "video/x-flv",
+    "video/x-ms-wmv",
+    "video/mp2t",
+    "video/ogg",
+    "application/x-mpegurl",
+}
 
 
 class AudioValidator:
@@ -172,20 +199,23 @@ class AudioValidator:
         file_obj: UploadFile,
         field_name: str,
         allow_mp4_audio: bool = False,
+        allow_video_to_audio: bool = True,
     ) -> None:
         """
-        Validates that the uploaded file is a genuine audio/music recording
-        (MP3, WAV, M4A, AAC, OGG, OPUS, WhatsApp Audio, FLAC, AMR, WMA, AIFF, etc.):
-        1. Checks extension or audio MIME type (handling mobile/browser MIME quirks cleanly).
-        2. Rejects non-audio binary signatures (PDF, PNG, JPG, ZIP, EXE, AVI, WEBP).
+        Validates that the uploaded file is a genuine audio/music recording or a
+        video/multimedia container (MPEG, MPG, MP4, MOV, AVI, MKV, WEBM, etc.) that
+        can be automatically transcoded into universal MP3 audio:
+        1. Checks extension or audio/video MIME type (handling mobile/browser quirks cleanly).
+        2. Rejects non-media binary signatures (PDF, PNG, JPG, GIF, BMP, WEBP, ZIP, EXE).
         """
         filename = file_obj.filename or ""
         ext = os.path.splitext(filename)[1].lower()
         ct = (file_obj.content_type or "").split(";")[0].strip().lower()
 
-        allowed_exts = ALLOWED_AUDIO_EXTENSIONS | ({".mp4"} if allow_mp4_audio else set())
+        can_convert_video = allow_video_to_audio or allow_mp4_audio
+        allowed_exts = ALLOWED_AUDIO_EXTENSIONS | (VIDEO_EXTENSIONS if can_convert_video else set())
         is_allowed_ext = ext in allowed_exts
-        is_explicit_non_audio_mime = (
+        is_explicit_non_media_mime = (
             ct.startswith("image/")
             or ct.startswith("text/")
             or ct in ("application/pdf", "application/zip", "application/x-zip-compressed", "application/msword")
@@ -193,23 +223,24 @@ class AudioValidator:
         is_allowed_mime = (
             ct.startswith("audio/")
             or ct in ALLOWED_AUDIO_MIMES
+            or (can_convert_video and (ct.startswith("video/") or ct in CONVERTIBLE_VIDEO_MIMES))
             or (ct in ("video/ogg", "video/3gpp", "video/3gpp2", "video/webm", "video/mp4", "video/quicktime") and is_allowed_ext)
-            or (is_allowed_ext and not is_explicit_non_audio_mime)
+            or (is_allowed_ext and not is_explicit_non_media_mime)
         )
 
-        if not (is_allowed_ext or (not ext and (ct.startswith("audio/") or ct in ("application/ogg",)))):
+        if not (is_allowed_ext or (not ext and (ct.startswith("audio/") or (can_convert_video and ct.startswith("video/")) or ct in ("application/ogg",)))):
             raise HTTPException(
                 status_code=400,
                 detail=(
                     f"Unsupported file '{ext or 'unknown'}' for '{field_name}'. "
-                    f"Please upload an audio or music file (MP3, WAV, M4A, AAC, OGG, OPUS, WhatsApp Audio, FLAC, AMR, etc.)."
+                    f"Please upload an audio or video file (MP3, WAV, M4A, AAC, OGG, OPUS, MPEG, MP4, MOV, etc.)."
                 ),
             )
 
         if ct and not is_allowed_mime:
             raise HTTPException(
                 status_code=400,
-                detail=f"Invalid content type '{file_obj.content_type}' for '{field_name}'. Expected an audio file.",
+                detail=f"Invalid content type '{file_obj.content_type}' for '{field_name}'. Expected an audio or convertible video file.",
             )
 
         # Read first 512 bytes for magic byte verification
@@ -222,20 +253,22 @@ class AudioValidator:
                 detail=f"Uploaded file for '{field_name}' is empty.",
             )
 
-        # Reject known non-audio formats
+        # Reject known non-media formats
         for sig, label in FORBIDDEN_BINARY_SIGNATURES:
             if header.startswith(sig):
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Uploaded file for '{field_name}' is a {label}, not an audio file.",
+                    detail=f"Uploaded file for '{field_name}' is a {label}, not an audio or video file.",
                 )
 
-        # Reject RIFF AVI / WEBP while allowing RIFF WAVE (.wav)
-        if header.startswith(b"RIFF") and len(header) >= 12 and header[8:12] in (b"AVI ", b"WEBP"):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Uploaded file for '{field_name}' is a video/image container, not an audio file.",
-            )
+        # Reject RIFF WEBP images (allow RIFF WAVE .wav and RIFF AVI video when converting)
+        if header.startswith(b"RIFF") and len(header) >= 12:
+            riff_type = header[8:12]
+            if riff_type == b"WEBP" or (riff_type == b"AVI " and not can_convert_video):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Uploaded file for '{field_name}' is a video/image container, not an audio file.",
+                )
 
     @classmethod
     async def validate_mp3_file(cls, file_obj: UploadFile, field_name: str) -> None:

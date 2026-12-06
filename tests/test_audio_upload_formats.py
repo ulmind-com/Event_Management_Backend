@@ -58,6 +58,18 @@ async def test_audio_validator_accepts_whatsapp_and_standard_formats():
     f_mp4_admin = UploadFile(filename="stage_track.mp4", file=io.BytesIO(m4a_header), headers={"content-type": "video/mp4"})
     await AudioValidator.validate_audio_file(f_mp4_admin, "Audition Audio Track", allow_mp4_audio=True)
 
+    # MPEG / MPG / MOV / AVI video containers are accepted for auto-conversion to MP3 audio
+    mpeg_header = b"\x00\x00\x01\xba" + b"\x00" * 32
+    f_mpeg = UploadFile(filename="dance_track.mpeg", file=io.BytesIO(mpeg_header), headers={"content-type": "video/mpeg"})
+    await AudioValidator.validate_audio_file(f_mpeg, "Audition Audio Track")
+
+    f_mov = UploadFile(filename="stage_song.mov", file=io.BytesIO(m4a_header), headers={"content-type": "video/quicktime"})
+    await AudioValidator.validate_audio_file(f_mov, "Audition Audio Track")
+
+    avi_header = b"RIFF\x24\x00\x00\x00AVI " + b"\x00" * 32
+    f_avi = UploadFile(filename="clip.avi", file=io.BytesIO(avi_header), headers={"content-type": "video/x-msvideo"})
+    await AudioValidator.validate_audio_file(f_avi, "Audition Audio Track")
+
     # Fake PNG masquerading as .opus must still be rejected
     fake_png = UploadFile(filename="fake.opus", file=io.BytesIO(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32), headers={"content-type": "audio/ogg"})
     with pytest.raises(Exception) as exc:
@@ -126,6 +138,72 @@ def test_submit_competition_accepts_whatsapp_opus_and_returns_playable_mp3():
         body = resp.json()
         assert body["audio_url"] == normalized_mp3_url
         assert body["submission_url"] == normalized_mp3_url
+        up_mock.assert_called_once()
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_submit_competition_accepts_mpeg_video_and_converts_to_mp3():
+    comp_oid = ObjectId()
+    user_doc = {"email": "dancer@example.com", "role": "USER"}
+
+    comp_doc = {
+        "_id": comp_oid,
+        "title": "Nrityashastra",
+        "allow_audio_upload": True,
+        "allow_video_link": False,
+        "allow_file_upload": False,
+        "submission_formats": ["AUDIO"],
+        "dynamic_submission_fields": [
+            {"name": "Audition Audio Track", "type": "AUDIO", "required": True}
+        ],
+    }
+    reg_doc = {
+        "_id": ObjectId(),
+        "competition_id": str(comp_oid),
+        "user_email": "dancer@example.com",
+        "status": "CONFIRMED",
+        "payment_status": "PAID",
+        "category": "Solo",
+    }
+
+    mock_comp_col = MagicMock()
+    mock_comp_col.find_one = AsyncMock(return_value=comp_doc)
+    mock_comp_col.update_one = AsyncMock()
+
+    mock_reg_col = MagicMock()
+    mock_reg_col.find_one = AsyncMock(return_value=reg_doc)
+    mock_reg_col.update_many = AsyncMock()
+
+    mock_sub_cursor = MagicMock()
+    mock_sub_cursor.to_list = AsyncMock(return_value=[])
+    mock_sub_col = MagicMock()
+    mock_sub_col.find.return_value = mock_sub_cursor
+    mock_sub_col.insert_one = AsyncMock(return_value=MagicMock(inserted_id=ObjectId()))
+
+    converted_mp3_url = "https://res.cloudinary.com/mkbilzxz/video/upload/v1/eventora/submissions/dance.mp3"
+
+    app.dependency_overrides[get_current_user] = lambda: user_doc
+    try:
+        with (
+            patch("app.api.routes.advanced_competitions.competition_collection", mock_comp_col),
+            patch("app.api.routes.advanced_competitions.competition_registration_collection", mock_reg_col),
+            patch("app.api.routes.advanced_competitions.competition_submission_collection", mock_sub_col),
+            patch("app.api.routes.advanced_competitions.upload_audio", return_value=converted_mp3_url) as up_mock,
+            patch("app.api.routes.advanced_competitions.ws_manager.broadcast_to_competition", new=AsyncMock()),
+        ):
+            client = TestClient(app)
+            mpeg_bytes = b"\x00\x00\x01\xba" + b"\x00" * 64
+            resp = client.post(
+                f"/api/v1/competitions/{comp_oid}/submissions",
+                files={"files": ("StagePerformance.mpeg", mpeg_bytes, "video/mpeg")},
+                data={"field_names": "Audition Audio Track"},
+            )
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["audio_url"] == converted_mp3_url
+        assert body["submission_url"] == converted_mp3_url
         up_mock.assert_called_once()
     finally:
         app.dependency_overrides.clear()

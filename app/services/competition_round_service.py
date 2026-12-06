@@ -403,6 +403,24 @@ class CompetitionRoundService:
             score_filter["round_number"] = target_r_num
 
         round_scores = await judge_score_collection.find(score_filter).to_list(length=5000)
+
+        judge_emails_list = list({
+            (sc.get("judge_email") or "").strip().lower()
+            for sc in round_scores
+            if sc.get("judge_email")
+        })
+        judge_names_map: Dict[str, str] = {}
+        if judge_emails_list:
+            j_docs = await user_collection.find(
+                {"email": {"$in": judge_emails_list}},
+                {"email": 1, "full_name": 1, "name": 1},
+            ).to_list(length=len(judge_emails_list) * 2 + 10)
+            for j_doc in j_docs:
+                j_em_key = (j_doc.get("email") or "").strip().lower()
+                j_disp = (j_doc.get("full_name") or j_doc.get("name") or "").strip()
+                if j_em_key and j_disp:
+                    judge_names_map[j_em_key] = j_disp
+
         scores_by_email: Dict[str, List[float]] = {}
         scores_by_sub_id: Dict[str, List[float]] = {}
         judge_breakdown_by_email: Dict[str, List[Dict[str, Any]]] = {}
@@ -412,8 +430,16 @@ class CompetitionRoundService:
             em = (sc.get("participant_id") or sc.get("user_email") or "").strip().lower()
             s_id = str(sc.get("submission_id") or "").strip()
             val = float(sc.get("total_score") or 0.0)
+            j_em_raw = (sc.get("judge_email") or "").strip()
+            j_em_clean = j_em_raw.lower()
+            j_name = (
+                judge_names_map.get(j_em_clean)
+                or (sc.get("judge_name") or "").strip()
+                or (j_em_clean.split("@")[0].replace(".", " ").replace("_", " ").title() if j_em_clean else "Judge")
+            )
             breakdown_item = {
-                "judge_email": sc.get("judge_email"),
+                "judge_email": j_em_raw,
+                "judge_name": j_name,
                 "total_score": val,
                 "scores": sc.get("scores", {}),
                 "comments": sc.get("comments") or sc.get("feedback") or ""

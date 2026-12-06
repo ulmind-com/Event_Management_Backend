@@ -141,6 +141,7 @@ class RankingService:
             if "registration_reference" in p: result["registration_reference"] = p["registration_reference"]
             if "registration_id" in p: result["registration_id"] = p["registration_id"]
             if "judge_details" in p: result["judge_details"] = p["judge_details"]
+            if "judge_score_count" in p: result["judge_score_count"] = p["judge_score_count"]
             if "comments" in p: result["comments"] = p["comments"]
             if "is_present" in p: result["is_present"] = p["is_present"]
             if "attendance_status" in p: result["attendance_status"] = p["attendance_status"]

@@ -18,12 +18,22 @@ def get_password_hash(password: str) -> str:
     salt = bcrypt.gensalt()
     return bcrypt.hashpw(password.encode('utf-8'), salt).decode('utf-8')
 
+MAX_TOKEN_LIFETIME = timedelta(days=3650)
+
+
 def create_access_token(data: dict, expires_delta: timedelta | None = None) -> str:
     to_encode = data.copy()
-    if expires_delta:
-        expire = datetime.now(timezone.utc) + expires_delta
+    now = datetime.now(timezone.utc)
+    if expires_delta is not None:
+        effective_delta = min(max(expires_delta, timedelta(minutes=1)), MAX_TOKEN_LIFETIME)
+        expire = now + effective_delta
     else:
-        expire = datetime.now(timezone.utc) + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+        try:
+            raw_minutes = int(settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+            clamped_minutes = max(1, min(raw_minutes, 5_256_000))
+            expire = now + timedelta(minutes=clamped_minutes)
+        except (ValueError, TypeError, OverflowError):
+            expire = now + MAX_TOKEN_LIFETIME
     to_encode.update({"exp": expire})
     encoded_jwt = jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
     return encoded_jwt

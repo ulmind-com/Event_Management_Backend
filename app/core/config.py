@@ -4,6 +4,18 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+def _parse_expire_minutes(env_name: str, default: int, max_minutes: int = 5_256_000) -> int:
+    """Parse token TTL env var cleanly and clamp to at most 10 years to avoid datetime OverflowError."""
+    raw = (os.getenv(env_name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return max(1, min(val, max_minutes))
+    except (ValueError, OverflowError):
+        return default
+
+
 class Settings:
     # MongoDB
     MONGODB_URI = os.getenv("MONGODB_URI")
@@ -23,8 +35,8 @@ class Settings:
         "uti_prod_secret_key_6901085843_eventora_secure_random_jwt_hash_2026_xyz"
     )
     ALGORITHM = os.getenv("ALGORITHM", "HS256")
-    ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "30"))
-    ADMIN_TOKEN_EXPIRE_MINUTES = int(os.getenv("ADMIN_TOKEN_EXPIRE_MINUTES", "60"))
+    ACCESS_TOKEN_EXPIRE_MINUTES = _parse_expire_minutes("ACCESS_TOKEN_EXPIRE_MINUTES", 30)
+    ADMIN_TOKEN_EXPIRE_MINUTES = _parse_expire_minutes("ADMIN_TOKEN_EXPIRE_MINUTES", 60)
 
     # Super Admin (from .env only — never hardcode)
     SUPER_ADMIN_EMAIL = os.getenv("SUPER_ADMIN_EMAIL")

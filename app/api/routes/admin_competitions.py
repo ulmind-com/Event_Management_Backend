@@ -2213,7 +2213,7 @@ async def admin_upload_participant_music(
     if not target_field:
         target_field = "Audition Audio Track"
 
-    await AudioValidator.validate_audio_file(file, target_field)
+    await AudioValidator.validate_audio_file(file, target_field, allow_mp4_audio=True)
     await file.seek(0)
     file_bytes = await file.read()
     if not file_bytes:

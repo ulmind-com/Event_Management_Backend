@@ -8,6 +8,8 @@ ALLOWED_AUDIO_EXTENSIONS = {
     ".wav",
     ".wave",
     ".m4a",
+    ".m4b",
+    ".m4r",
     ".aac",
     ".ogg",
     ".oga",
@@ -43,12 +45,16 @@ ALLOWED_AUDIO_MIMES = {
     "audio/wave",
     "audio/vnd.wave",
     "audio/mp4",
+    "audio/mp4a-latm",
     "audio/x-m4a",
     "audio/m4a",
     "audio/aac",
     "audio/x-aac",
+    "audio/vnd.dlna.adts",
+    "audio/x-hx-aac-adts",
     "audio/ogg",
     "audio/opus",
+    "audio/x-opus+ogg",
     "audio/vorbis",
     "audio/flac",
     "audio/x-flac",
@@ -62,7 +68,11 @@ ALLOWED_AUDIO_MIMES = {
     "audio/caf",
     "audio/x-caf",
     "application/ogg",
+    "application/mp4",
     "application/octet-stream",  # WhatsApp / mobile file pickers often emit octet-stream for .opus/.amr
+    "binary/octet-stream",
+    "application/x-unknown",
+    "application/force-download",
 }
 
 YOUTUBE_REGEX = re.compile(
@@ -157,25 +167,37 @@ class AudioValidator:
         return None
 
     @classmethod
-    async def validate_audio_file(cls, file_obj: UploadFile, field_name: str) -> None:
+    async def validate_audio_file(
+        cls,
+        file_obj: UploadFile,
+        field_name: str,
+        allow_mp4_audio: bool = False,
+    ) -> None:
         """
         Validates that the uploaded file is a genuine audio/music recording
         (MP3, WAV, M4A, AAC, OGG, OPUS, WhatsApp Audio, FLAC, AMR, WMA, AIFF, etc.):
-        1. Checks extension or audio MIME type (handling mobile octet-stream cleanly).
+        1. Checks extension or audio MIME type (handling mobile/browser MIME quirks cleanly).
         2. Rejects non-audio binary signatures (PDF, PNG, JPG, ZIP, EXE, AVI, WEBP).
         """
         filename = file_obj.filename or ""
         ext = os.path.splitext(filename)[1].lower()
-        ct = (file_obj.content_type or "").lower()
+        ct = (file_obj.content_type or "").split(";")[0].strip().lower()
 
-        is_allowed_ext = ext in ALLOWED_AUDIO_EXTENSIONS
+        allowed_exts = ALLOWED_AUDIO_EXTENSIONS | ({".mp4"} if allow_mp4_audio else set())
+        is_allowed_ext = ext in allowed_exts
+        is_explicit_non_audio_mime = (
+            ct.startswith("image/")
+            or ct.startswith("text/")
+            or ct in ("application/pdf", "application/zip", "application/x-zip-compressed", "application/msword")
+        )
         is_allowed_mime = (
             ct.startswith("audio/")
             or ct in ALLOWED_AUDIO_MIMES
-            or (ct in ("video/ogg", "video/3gpp", "video/webm") and is_allowed_ext)
+            or (ct in ("video/ogg", "video/3gpp", "video/3gpp2", "video/webm", "video/mp4", "video/quicktime") and is_allowed_ext)
+            or (is_allowed_ext and not is_explicit_non_audio_mime)
         )
 
-        if not (is_allowed_ext or (not ext and ct.startswith("audio/"))):
+        if not (is_allowed_ext or (not ext and (ct.startswith("audio/") or ct in ("application/ogg",)))):
             raise HTTPException(
                 status_code=400,
                 detail=(

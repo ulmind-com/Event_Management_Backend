@@ -42,6 +42,22 @@ async def test_audio_validator_accepts_whatsapp_and_standard_formats():
     f_amr = UploadFile(filename="voice.amr", file=io.BytesIO(amr_header), headers={"content-type": "audio/amr"})
     await AudioValidator.validate_audio_file(f_amr, "Audition Audio Track")
 
+    # Parameterized application/ogg; codecs=opus MIME
+    f_ogg_param = UploadFile(filename="voice.ogg", file=io.BytesIO(ogg_header), headers={"content-type": "application/ogg; codecs=opus"})
+    await AudioValidator.validate_audio_file(f_ogg_param, "Audition Audio Track")
+
+    # M4A reported as video/mp4 by browser/OS
+    f_m4a_v = UploadFile(filename="song.m4a", file=io.BytesIO(m4a_header), headers={"content-type": "video/mp4"})
+    await AudioValidator.validate_audio_file(f_m4a_v, "Audition Audio Track")
+
+    # AAC reported as audio/vnd.dlna.adts on Windows
+    f_aac = UploadFile(filename="track.aac", file=io.BytesIO(b"\xff\xf1\x50\x80\x02\x1f\xfc" + b"\x00" * 32), headers={"content-type": "audio/vnd.dlna.adts"})
+    await AudioValidator.validate_audio_file(f_aac, "Audition Audio Track")
+
+    # Admin audio upload allows .mp4 audio containers when allow_mp4_audio=True
+    f_mp4_admin = UploadFile(filename="stage_track.mp4", file=io.BytesIO(m4a_header), headers={"content-type": "video/mp4"})
+    await AudioValidator.validate_audio_file(f_mp4_admin, "Audition Audio Track", allow_mp4_audio=True)
+
     # Fake PNG masquerading as .opus must still be rejected
     fake_png = UploadFile(filename="fake.opus", file=io.BytesIO(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32), headers={"content-type": "audio/ogg"})
     with pytest.raises(Exception) as exc:

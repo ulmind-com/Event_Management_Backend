@@ -1089,7 +1089,7 @@ async def submit_files(
         # Check if user tried to upload a direct video file (allow audio-only WhatsApp .opus/.ogg/.3gp/.webm when targeting audio):
         filename_lower = (file_obj.filename or "").lower()
         file_ext = os.path.splitext(filename_lower)[1]
-        ct = (file_obj.content_type or "").lower()
+        ct = (file_obj.content_type or "").split(";")[0].strip().lower()
 
         is_audio_candidate = (
             file_ext in ALLOWED_AUDIO_EXTENSIONS

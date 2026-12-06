@@ -1,7 +1,9 @@
 import re
 import logging
+from datetime import datetime, timezone
+from typing import Any, Optional
 from bson import ObjectId
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Query
 from app.core.admin_auth import get_current_admin
 from app.core.database import (
     user_collection,
@@ -12,12 +14,49 @@ from app.core.database import (
 from app.schemas.judge import JudgeCreateReq, JudgeUpdateReq, JudgeAssignmentReq
 from app.services.email import EmailService
 from app.services.audit import log_admin_action
-from datetime import datetime, timezone
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+_JUDGE_ROLE_QUERY = {"role": {"$regex": r"^\s*judge\s*$", "$options": "i"}, "is_deleted": {"$ne": True}}
+_JUDGE_PROJECTION = {
+    "password_hash": 0,
+    "hashed_password": 0,
+    "password": 0,
+    "webauthn_credentials": 0,
+    "passkeys": 0,
+    "otp": 0,
+}
+
+
+def _sanitize_bson(value: Any) -> Any:
+    """Recursively convert Mongo/BSON types into JSON-safe values."""
+    if isinstance(value, ObjectId):
+        return str(value)
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, dict):
+        return {str(k): _sanitize_bson(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_bson(v) for v in value]
+    if hasattr(value, "to_decimal") and callable(value.to_decimal):
+        return float(value.to_decimal())
+    return value
+
+
+async def _publish_judge_realtime(event_name: str, payload: dict, comp_id: Optional[str] = None) -> None:
+    """Best-effort realtime broadcast so open admin modals refresh judge state."""
+    try:
+        from app.services.realtime_service import realtime_bus
+        channels = ["admin:judges", "admin:competitions"]
+        if comp_id:
+            channels.append(f"competition:{comp_id}")
+        for ch in channels:
+            await realtime_bus.publish(ch, event_name, payload)
+    except Exception:
+        pass
 
 @router.post("/")
 async def create_judge(req: JudgeCreateReq, bg_tasks: BackgroundTasks, admin: dict = Depends(get_current_admin)):
@@ -38,34 +77,59 @@ async def create_judge(req: JudgeCreateReq, bg_tasks: BackgroundTasks, admin: di
     doc["registration_complete"] = True
     doc["created_at"] = datetime.now(timezone.utc)
     
-    await user_collection.insert_one(doc)
+    res = await user_collection.insert_one(doc)
     bg_tasks.add_task(EmailService.send_judge_invitation, clean_email, req.full_name)
-    return {"message": "Judge created successfully", "email": clean_email}
+    await _publish_judge_realtime("JUDGE_CREATED", {"email": clean_email, "judge_id": str(res.inserted_id)})
+    return {
+        "message": "Judge created successfully",
+        "email": clean_email,
+        "_id": str(res.inserted_id),
+        "role": "JUDGE",
+    }
 
 @router.get("/")
-async def list_judges(admin: dict = Depends(get_current_admin)):
-    """List all judges enriched with their competition assignment count."""
-    judges = await user_collection.find({"role": "JUDGE"}).to_list(length=200)
+async def list_judges(
+    limit: int = Query(500, ge=1, le=2000),
+    search: Optional[str] = Query(None),
+    admin: dict = Depends(get_current_admin),
+):
+    """List all judges newest-first, enriched with their competition assignment count."""
+    query: dict[str, Any] = dict(_JUDGE_ROLE_QUERY)
+    if search and search.strip():
+        rx = {"$regex": re.escape(search.strip()), "$options": "i"}
+        query["$or"] = [{"full_name": rx}, {"name": rx}, {"email": rx}, {"designation": rx}]
+
+    judges = (
+        await user_collection.find(query, _JUDGE_PROJECTION)
+        .sort([("created_at", -1), ("_id", -1)])
+        .to_list(length=limit)
+    )
     
     # Pre-fetch all judge assignments for rapid mapping
-    all_assignments = await judge_assignment_collection.find().to_list(length=1000)
+    all_assignments = await judge_assignment_collection.find().to_list(length=5000)
     assignments_by_email: dict[str, list[str]] = {}
     for a in all_assignments:
         j_email = str(a.get("judge_email", "")).strip().lower()
-        c_id = str(a.get("competition_id", ""))
+        c_id = str(a.get("competition_id", "")).strip()
         if j_email and c_id:
-            assignments_by_email.setdefault(j_email, []).append(c_id)
+            bucket = assignments_by_email.setdefault(j_email, [])
+            if c_id not in bucket:
+                bucket.append(c_id)
 
-    for j in judges:
-        j["_id"] = str(j["_id"])
+    sanitized_judges = []
+    for raw_j in judges:
+        j = _sanitize_bson(raw_j)
         email_key = str(j.get("email", "")).strip().lower()
         assigned_comp_ids = assignments_by_email.get(email_key, [])
+        j["email"] = email_key or str(j.get("email", "")).strip()
+        j["role"] = "JUDGE"
         j["name"] = j.get("name") or j.get("full_name") or "Judge"
         j["full_name"] = j.get("full_name") or j.get("name") or "Judge"
         j["assigned_competitions"] = assigned_comp_ids
         j["assigned_count"] = len(assigned_comp_ids)
+        sanitized_judges.append(j)
         
-    return judges
+    return sanitized_judges
 
 @router.get("/{email}/assignments")
 async def get_judge_assignments(email: str, admin: dict = Depends(get_current_admin)):
@@ -123,7 +187,7 @@ async def assign_judge(req: JudgeAssignmentReq, bg_tasks: BackgroundTasks, admin
     
     judge = await user_collection.find_one({
         "email": {"$regex": f"^{re.escape(clean_email)}$", "$options": "i"},
-        "role": "JUDGE"
+        **_JUDGE_ROLE_QUERY,
     })
     if not judge:
         raise HTTPException(status_code=404, detail="Judge not found")
@@ -139,8 +203,9 @@ async def assign_judge(req: JudgeAssignmentReq, bg_tasks: BackgroundTasks, admin
     if existing_assignment:
         raise HTTPException(status_code=409, detail="Judge is already assigned to this competition.")
         
+    judge_email = str(judge.get("email") or clean_email).strip().lower()
     doc = {
-        "judge_email": judge.get("email") or clean_email,
+        "judge_email": judge_email,
         "competition_id": clean_comp_id,
         "assigned_by": admin.get("email"),
         "assigned_at": datetime.now(timezone.utc)
@@ -159,7 +224,6 @@ async def assign_judge(req: JudgeAssignmentReq, bg_tasks: BackgroundTasks, admin
 
     comp_name = (comp.get("title") or comp.get("name")) if comp else None
     judge_name = judge.get("full_name") or judge.get("name") or "Judge"
-    judge_email = judge.get("email") or clean_email
 
     # Automatically activate judge scoring and open judging status for this competition
     if comp and not comp.get("judge_scoring_enabled"):
@@ -170,6 +234,11 @@ async def assign_judge(req: JudgeAssignmentReq, bg_tasks: BackgroundTasks, admin
 
     # Dispatches official appointment email immediately upon assignment
     bg_tasks.add_task(EmailService.send_judge_invitation, judge_email, judge_name, comp_name)
+    await _publish_judge_realtime(
+        "JUDGE_ASSIGNED",
+        {"judge_email": judge_email, "competition_id": clean_comp_id},
+        comp_id=clean_comp_id,
+    )
 
     return {"message": "Judge assigned successfully", "competition": comp_name}
     
@@ -189,6 +258,11 @@ async def remove_judge_assignment(req: JudgeAssignmentReq, admin: dict = Depends
     })
     if res.deleted_count == 0:
         raise HTTPException(status_code=404, detail="Assignment not found")
+    await _publish_judge_realtime(
+        "JUDGE_UNASSIGNED",
+        {"judge_email": clean_email.lower(), "competition_id": clean_comp_id},
+        comp_id=clean_comp_id,
+    )
     return {"message": "Assignment removed successfully"}
 
 @router.get("/{identifier}")
@@ -205,14 +279,14 @@ async def get_judge(identifier: str, admin: dict = Depends(get_current_admin)):
         "email": {"$regex": f"^{re.escape(clean_id)}$", "$options": "i"}
     })
 
-    judge = await user_collection.find_one({
-        "$or": query_conditions,
-        "role": "JUDGE"
-    })
+    judge = await user_collection.find_one(
+        {"$or": query_conditions, **_JUDGE_ROLE_QUERY},
+        _JUDGE_PROJECTION,
+    )
     if not judge:
         raise HTTPException(status_code=404, detail="Judge not found.")
 
-    judge["_id"] = str(judge["_id"])
+    judge = _sanitize_bson(judge)
     email_key = str(judge.get("email", "")).strip().lower()
     assignments = await judge_assignment_collection.find({
         "judge_email": {"$regex": f"^{re.escape(email_key)}$", "$options": "i"}
@@ -258,9 +332,8 @@ async def update_judge(
         {"$set": update_data}
     )
 
-    updated_judge = await user_collection.find_one({"_id": judge["_id"]})
-    updated_judge["_id"] = str(updated_judge["_id"])
-    return updated_judge
+    updated_judge = await user_collection.find_one({"_id": judge["_id"]}, _JUDGE_PROJECTION)
+    return _sanitize_bson(updated_judge)
 
 @router.delete("/{identifier}")
 async def delete_judge(

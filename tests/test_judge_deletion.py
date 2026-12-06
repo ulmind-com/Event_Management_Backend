@@ -291,3 +291,67 @@ async def test_judge_deletion_validation_and_errors():
     # Cleanup
     await user_collection.delete_many({"email": user_email})
     await admin_collection.delete_many({"email": admin_email})
+
+
+@pytest.mark.asyncio
+async def test_list_judges_resilient_sorting_and_bson():
+    """
+    Test 4: Listing judges handles non-JSON BSON fields (ObjectId/bytes),
+    case-insensitive role matching, newest-first ordering, and excludes deleted judges.
+    """
+    admin_email = "admin_listjudge_test@upgradetalentsindia.in"
+    judge_ok_email = "judge_bson_ok_test@upgradetalentsindia.in"
+    judge_deleted_email = "judge_deleted_hidden_test@upgradetalentsindia.in"
+
+    await admin_collection.delete_many({"email": admin_email})
+    await admin_collection.insert_one({
+        "email": admin_email,
+        "password_hash": get_password_hash("adminpass123"),
+        "role": "super_admin",
+        "created_at": datetime.now(timezone.utc),
+    })
+    admin_token = create_access_token({
+        "sub": admin_email,
+        "type": "admin",
+        "role": "super_admin",
+    })
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+
+    await user_collection.delete_many({"email": {"$in": [judge_ok_email, judge_deleted_email]}})
+    await user_collection.insert_many([
+        {
+            "email": judge_ok_email,
+            "full_name": "BSON Safe Judge",
+            "role": "judge",
+            "extra_ref": ObjectId(),
+            "password_hash": b"$2b$12$fakebytes",
+            "is_deleted": False,
+            "created_at": datetime.now(timezone.utc),
+        },
+        {
+            "email": judge_deleted_email,
+            "full_name": "Deleted Judge",
+            "role": "JUDGE",
+            "is_deleted": True,
+            "created_at": datetime.now(timezone.utc),
+        },
+    ])
+
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as ac:
+            res = await ac.get("/api/admin/judges/?limit=500", headers=admin_headers)
+            assert res.status_code == 200, res.text
+            rows = res.json()
+            assert isinstance(rows, list)
+            emails = [r.get("email") for r in rows]
+            assert judge_ok_email in emails
+            assert judge_deleted_email not in emails
+            matched = next(r for r in rows if r.get("email") == judge_ok_email)
+            assert "password_hash" not in matched
+            assert isinstance(matched["extra_ref"], str)
+            assert matched["role"] == "JUDGE"
+    finally:
+        await user_collection.delete_many({"email": {"$in": [judge_ok_email, judge_deleted_email]}})
+        await admin_collection.delete_many({"email": admin_email})

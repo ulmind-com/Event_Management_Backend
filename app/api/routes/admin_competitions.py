@@ -1153,12 +1153,15 @@ async def judging_progress(comp_id: str, admin: dict = Depends(get_current_admin
     completed = total_scores + total_skips
     
     # Per-judge breakdown
-    judges = await judge_assignment_collection.find({"competition_id": {"$in": comp_matches}}).to_list(100)
+    judges = await judge_assignment_collection.find({"competition_id": {"$in": comp_matches}}).to_list(500)
     judge_details = []
     for j in judges:
-        email = j["judge_email"]
-        scored = await judge_score_collection.count_documents({"competition_id": {"$in": comp_matches}, "judge_email": email})
-        skipped = await coi_skip_collection.count_documents({"competition_id": {"$in": comp_matches}, "judge_email": email})
+        email = str(j.get("judge_email") or "").strip().lower()
+        if not email:
+            continue
+        email_rx = {"$regex": f"^{re.escape(email)}$", "$options": "i"}
+        scored = await judge_score_collection.count_documents({"competition_id": {"$in": comp_matches}, "judge_email": email_rx})
+        skipped = await coi_skip_collection.count_documents({"competition_id": {"$in": comp_matches}, "judge_email": email_rx})
         judge_details.append({
             "judge_email": email,
             "scored": scored,

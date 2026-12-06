@@ -24,6 +24,7 @@ from app.schemas.competition import (
 from app.core.websocket import ws_manager
 from app.services.competition_stage_service import CompetitionStageService
 from app.services.competition_round_service import CompetitionRoundService
+from app.services.competition_lifecycle import dedupe_id_variants
 from datetime import datetime, timezone
 
 router = APIRouter()
@@ -825,26 +826,83 @@ async def submit_score(submission_id: str, req: ScoreReq, judge: dict = Depends(
     Submits final official scores.
     STRICT ENFORCEMENT: A participant can only be scored once per judge in a competition.
     Subsequent scoring attempts for the same participant are strictly rejected.
+    Supports both uploaded `competition_submissions._id` and live/offline `competition_registrations._id`.
     """
-    try:
-        sub_id = ObjectId(submission_id)
-    except Exception:
+    clean_sid = str(submission_id).strip()
+    sub_id = ObjectId(clean_sid) if ObjectId.is_valid(clean_sid) else None
+    id_variants: List[Any] = dedupe_id_variants([clean_sid, sub_id])
+    if not id_variants:
         raise HTTPException(status_code=400, detail="Invalid submission ID")
 
-    submission = await competition_submission_collection.find_one({"_id": sub_id})
-    if not submission:
-        raise HTTPException(status_code=404, detail="Submission not found")
+    submission = await competition_submission_collection.find_one({"_id": {"$in": id_variants}})
+    comp_id = str(submission["competition_id"]) if submission and submission.get("competition_id") else ""
 
-    comp_id = str(submission["competition_id"])
-    await verify_judge_assignment(judge["email"], comp_id)
+    if not submission:
+        # Contestants who registered for live/offline performances without uploading audio/video
+        # are listed under their registration `_id` in `/judge/{comp_id}/contestants`.
+        reg = await competition_registration_collection.find_one({"_id": {"$in": id_variants}})
+        is_legacy_reg = False
+        if not reg:
+            reg = await registration_collection.find_one({"_id": {"$in": id_variants}})
+            is_legacy_reg = bool(reg)
+        if not reg:
+            raise HTTPException(status_code=404, detail="Submission not found")
+
+        comp_id = str(reg.get("competition_id") or reg.get("activity_id") or "").strip()
+        if not comp_id:
+            raise HTTPException(status_code=404, detail="Competition not found")
+
+        await verify_judge_assignment(judge["email"], comp_id)
+        reg_email = (reg.get("user_email") or reg.get("email") or "").strip().lower()
+        comp_matches = dedupe_id_variants([comp_id, ObjectId(comp_id) if ObjectId.is_valid(comp_id) else None])
+
+        # Reuse an existing submission for this participant if one was uploaded meanwhile
+        if reg_email:
+            submission = await competition_submission_collection.find_one({
+                "competition_id": {"$in": comp_matches},
+                "user_email": {"$regex": f"^{re.escape(reg_email)}$", "$options": "i"},
+            })
+
+        if not submission:
+            now_utc = datetime.now(timezone.utc)
+            stub_doc = {
+                "competition_id": comp_id,
+                "user_email": reg_email,
+                "user_name": reg.get("user_name") or reg.get("participant_name") or reg.get("name"),
+                "category": reg.get("category") or "General",
+                "registration_id": str(reg["_id"]),
+                "files": {},
+                "status": SubmissionStatus.APPROVED.value,
+                "is_stage_placeholder": True,
+                "submitted_at": now_utc,
+                "updated_at": now_utc,
+            }
+            ins_res = await competition_submission_collection.insert_one(stub_doc)
+            stub_doc["_id"] = ins_res.inserted_id
+            submission = stub_doc
+
+            target_reg_col = registration_collection if is_legacy_reg else competition_registration_collection
+            await target_reg_col.update_one(
+                {"_id": reg["_id"]},
+                {"$set": {"submission_id": str(ins_res.inserted_id), "updated_at": now_utc}},
+            )
+    else:
+        await verify_judge_assignment(judge["email"], comp_id)
+
+    resolved_sub_oid = submission["_id"]
+    resolved_sub_id = str(resolved_sub_oid)
+    comp_matches_sess = dedupe_id_variants([comp_id, ObjectId(comp_id) if ObjectId.is_valid(comp_id) else None])
 
     # Check if session-based judging is active
-    session = await judging_session_collection.find_one({"competition_id": comp_id, "status": "OPEN"})
+    session = await judging_session_collection.find_one({
+        "competition_id": {"$in": comp_matches_sess},
+        "status": "OPEN",
+    })
     if session and session.get("pin"):
         if judge["email"] not in session.get("verified_judges", []):
             raise HTTPException(status_code=403, detail="You must verify the session PIN before scoring.")
 
-    if submission.get("status") not in [SubmissionStatus.SUBMITTED.value, SubmissionStatus.APPROVED.value, "Scored"]:
+    if str(submission.get("status") or "").upper() in ["REJECTED", "DISQUALIFIED", "ELIMINATED", "DRAFT"]:
         raise HTTPException(status_code=400, detail="Submission is not in a scorable state.")
 
     comp = None
@@ -864,8 +922,11 @@ async def submit_score(submission_id: str, req: ScoreReq, judge: dict = Depends(
         raise HTTPException(status_code=400, detail="Judging phase is closed for this competition.")
 
     # Check COI skip
+    coi_sub_ids = dedupe_id_variants([clean_sid, resolved_sub_id])
     coi = await coi_skip_collection.find_one({
-        "competition_id": comp_id, "submission_id": str(submission_id), "judge_email": judge["email"]
+        "competition_id": comp_id,
+        "submission_id": {"$in": coi_sub_ids},
+        "judge_email": judge["email"],
     })
     if coi:
         raise HTTPException(status_code=400, detail="You have declared COI for this contestant. Cannot score.")
@@ -879,9 +940,12 @@ async def submit_score(submission_id: str, req: ScoreReq, judge: dict = Depends(
     participant_email = (submission.get("user_email") or "").strip()
 
     sub_matches: List[Dict[str, Any]] = [
-        {"submission_id": str(submission_id)},
-        {"submission_id": sub_id}
+        {"submission_id": resolved_sub_id},
+        {"submission_id": resolved_sub_oid},
+        {"submission_id": clean_sid},
     ]
+    if sub_id:
+        sub_matches.append({"submission_id": sub_id})
     if participant_email:
         sub_matches.extend([
             {"participant_id": participant_email},
@@ -924,7 +988,7 @@ async def submit_score(submission_id: str, req: ScoreReq, judge: dict = Depends(
         total_score += (score_val * weight)
 
     doc = {
-        "submission_id": str(submission_id),
+        "submission_id": resolved_sub_id,
         "competition_id": comp_id,
         "round_number": target_round,
         "participant_id": participant_email,
@@ -941,20 +1005,22 @@ async def submit_score(submission_id: str, req: ScoreReq, judge: dict = Depends(
     }
 
     await judge_score_collection.update_one(
-        {"submission_id": str(submission_id), "judge_email": judge["email"], "round_number": target_round},
+        {"submission_id": resolved_sub_id, "judge_email": judge["email"], "round_number": target_round},
         {"$set": doc},
         upsert=True
     )
 
     # Mark submission with scored_by_judges
     await competition_submission_collection.update_one(
-        {"_id": sub_id},
+        {"_id": resolved_sub_oid},
         {"$addToSet": {"scored_by_judges": judge["email"]}}
     )
 
-    # Delete draft after final submission
-    await draft_score_collection.delete_one({
-        "competition_id": comp_id, "submission_id": str(submission_id), "judge_email": judge["email"]
+    # Delete draft after final submission (draft may have been keyed by reg_id or resolved submission_id)
+    await draft_score_collection.delete_many({
+        "competition_id": comp_id,
+        "submission_id": {"$in": dedupe_id_variants([clean_sid, resolved_sub_id])},
+        "judge_email": judge["email"],
     })
 
     # ── WebSocket & SSE: Broadcast real-time update with live recalculated leaderboard ──

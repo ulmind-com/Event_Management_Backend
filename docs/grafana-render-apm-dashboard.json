@@ -33,7 +33,32 @@
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
-  "links": [],
+  "links": [
+    {
+      "asDropdown": false,
+      "icon": "bolt",
+      "includeVars": false,
+      "keepTime": false,
+      "tags": [],
+      "targetBlank": true,
+      "title": "Sentry Error & Stack Traces",
+      "tooltip": "Open Sentry Issues & Stack Traces",
+      "type": "link",
+      "url": "https://upgrade-talents-india.sentry.io/issues/"
+    },
+    {
+      "asDropdown": false,
+      "icon": "cloud",
+      "includeVars": false,
+      "keepTime": false,
+      "tags": [],
+      "targetBlank": true,
+      "title": "Cloudflare Workers Observability",
+      "tooltip": "Open Cloudflare Workers & Pages",
+      "type": "link",
+      "url": "https://dash.cloudflare.com"
+    }
+  ],
   "panels": [
     {
       "collapsed": false,
@@ -276,6 +301,7 @@
         "defaults": {
           "color": { "fixedColor": "red", "mode": "fixed" },
           "decimals": 0,
+          "noValue": "0 errors",
           "thresholds": { "mode": "absolute", "steps": [{ "color": "red", "value": null }] }
         },
         "overrides": []
@@ -362,7 +388,7 @@
       "fieldConfig": {
         "defaults": {
           "custom": { "drawStyle": "line", "fillOpacity": 10, "lineWidth": 2, "showPoints": "never" },
-          "unit": "s"
+          "unit": "ms"
         },
         "overrides": []
       },
@@ -374,17 +400,17 @@
       },
       "targets": [
         {
-          "expr": "histogram_quantile(0.50, sum by (le) (rate(uti_http_request_duration_seconds_bucket{endpoint=~\"$endpoint\"}[1m])))",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(uti_http_request_duration_seconds_bucket{endpoint=~\"$endpoint\"}[1m]))) * 1000",
           "legendFormat": "P50",
           "refId": "A"
         },
         {
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(uti_http_request_duration_seconds_bucket{endpoint=~\"$endpoint\"}[1m])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(uti_http_request_duration_seconds_bucket{endpoint=~\"$endpoint\"}[1m]))) * 1000",
           "legendFormat": "P95",
           "refId": "B"
         },
         {
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(uti_http_request_duration_seconds_bucket{endpoint=~\"$endpoint\"}[1m])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(uti_http_request_duration_seconds_bucket{endpoint=~\"$endpoint\"}[1m]))) * 1000",
           "legendFormat": "P99",
           "refId": "C"
         }
@@ -399,7 +425,11 @@
           "custom": { "drawStyle": "bars", "fillOpacity": 70, "lineWidth": 1, "stacking": { "mode": "normal" } },
           "unit": "reqps"
         },
-        "overrides": []
+        "overrides": [
+          { "matcher": { "id": "byRegexp", "options": "HTTP 2.." }, "properties": [{ "id": "color", "value": { "fixedColor": "green", "mode": "fixed" } }] },
+          { "matcher": { "id": "byRegexp", "options": "HTTP 4.." }, "properties": [{ "id": "color", "value": { "fixedColor": "orange", "mode": "fixed" } }] },
+          { "matcher": { "id": "byRegexp", "options": "HTTP 5.." }, "properties": [{ "id": "color", "value": { "fixedColor": "red", "mode": "fixed" } }] }
+        ]
       },
       "gridPos": { "h": 6, "w": 8, "x": 16, "y": 14 },
       "id": 11,
@@ -422,19 +452,125 @@
       "gridPos": { "h": 1, "w": 24, "x": 0, "y": 20 },
       "id": 103,
       "panels": [],
-      "title": "Live Backend Error & Warning Logs",
+      "title": "Endpoint Health Matrix & Live Request / Error Inspector",
       "type": "row"
     },
     {
-      "datasource": { "type": "loki", "uid": "${DS_LOKI}" },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "align": "auto", "cellOptions": { "type": "auto" }, "inspect": false },
+          "decimals": 1
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Endpoint" },
+            "properties": [{ "id": "custom.width", "value": 340 }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Requests (5m)" },
+            "properties": [
+              { "id": "decimals", "value": 0 },
+              { "id": "custom.cellOptions", "value": { "type": "color-background", "mode": "basic" } },
+              { "id": "color", "value": { "fixedColor": "rgba(0, 229, 255, 0.16)", "mode": "fixed" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Errors 4xx/5xx (5m)" },
+            "properties": [
+              { "id": "decimals", "value": 0 },
+              { "id": "thresholds", "value": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 1 }, { "color": "red", "value": 5 }] } },
+              { "id": "custom.cellOptions", "value": { "type": "color-text" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "P95 Latency" },
+            "properties": [
+              { "id": "unit", "value": "ms" },
+              { "id": "thresholds", "value": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 500 }, { "color": "red", "value": 1500 }] } },
+              { "id": "custom.cellOptions", "value": { "type": "color-text" } }
+            ]
+          }
+        ]
+      },
       "gridPos": { "h": 7, "w": 24, "x": 0, "y": 21 },
+      "id": 14,
+      "options": {
+        "cellHeight": "sm",
+        "showHeader": true,
+        "sortBy": [{ "desc": true, "displayName": "Requests (5m)" }]
+      },
+      "targets": [
+        {
+          "expr": "round(sum by (endpoint) (increase(uti_http_requests_total{endpoint=~\"$endpoint\"}[5m])))",
+          "format": "table",
+          "instant": true,
+          "refId": "A"
+        },
+        {
+          "expr": "round(sum by (endpoint) (increase(uti_http_requests_total{status_class=~\"4xx|5xx\",endpoint=~\"$endpoint\"}[5m])))",
+          "format": "table",
+          "instant": true,
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (endpoint, le) (rate(uti_http_request_duration_seconds_bucket{endpoint=~\"$endpoint\"}[5m]))) * 1000",
+          "format": "table",
+          "instant": true,
+          "refId": "C"
+        }
+      ],
+      "title": "Route Health Matrix (Requests, 4xx/5xx Errors & P95 Latency per API)",
+      "transformations": [
+        { "id": "merge", "options": {} },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": { "Time": true },
+            "renameByName": {
+              "Value #A": "Requests (5m)",
+              "Value #B": "Errors 4xx/5xx (5m)",
+              "Value #C": "P95 Latency",
+              "endpoint": "Endpoint"
+            }
+          }
+        }
+      ],
+      "type": "table"
+    },
+    {
+      "datasource": { "type": "loki", "uid": "${DS_LOKI}" },
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 28 },
       "id": 12,
       "options": {
         "dedupStrategy": "none",
         "enableLogDetails": true,
         "prettifyLogMessage": false,
         "showCommonLabels": false,
-        "showLabels": true,
+        "showLabels": false,
+        "showTime": true,
+        "sortOrder": "Descending",
+        "wrapLogMessage": true
+      },
+      "targets": [
+        {
+          "expr": "{service_name=\"uti-backend\"} | detected_level=~\"warn|error|fatal\"",
+          "refId": "A"
+        }
+      ],
+      "title": "Live Errors, Warnings & Slow/4xx-5xx Failures (Loki)",
+      "type": "logs"
+    },
+    {
+      "datasource": { "type": "loki", "uid": "${DS_LOKI}" },
+      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 28 },
+      "id": 13,
+      "options": {
+        "dedupStrategy": "none",
+        "enableLogDetails": true,
+        "prettifyLogMessage": false,
+        "showCommonLabels": false,
+        "showLabels": false,
         "showTime": true,
         "sortOrder": "Descending",
         "wrapLogMessage": true
@@ -445,7 +581,7 @@
           "refId": "A"
         }
       ],
-      "title": "Live Error & Request Logs (Loki)",
+      "title": "Live Serial Request Stream (All HTTP Traffic & Logs — Loki)",
       "type": "logs"
     }
   ],

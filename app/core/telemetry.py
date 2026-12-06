@@ -1,27 +1,28 @@
 """
 OpenTelemetry Metrics & Logs Exporter for Grafana Cloud (OTLP/HTTP)
 =================================================================
-Collects real-time Render backend APM & security signals and pushes them every 5s
-to Grafana Cloud's OTLP gateway without exposing a public scrape endpoint:
+Collects real-time Render backend APM, security & request log signals and pushes
+them to Grafana Cloud's OTLP gateway without exposing a public scrape endpoint:
   - HTTP request counts by route template, method, status_code, status_class
-  - HTTP request duration histogram in seconds (for P50 / P95 / P99 latency)
+  - Sub-second HTTP request duration histogram (P50 / P95 / P99 accuracy)
   - Live process resident memory in bytes (for Memory vs 512 MB Render cap)
   - Bounded 5-minute sliding-window client IP counters (for IP surveillance)
-  - Structured error / warning logs streamed to Grafana Cloud Loki
+  - Rich real-time structured HTTP request, warning, and error logs -> Grafana Loki
 """
 
 from collections import Counter, deque
 from contextlib import suppress
 import logging
 import os
+import re
 import resource
 import sys
 import threading
 import time
-from typing import Deque, Dict, Iterable, Optional, Tuple
+from typing import Any, Deque, Dict, Iterable, Optional, Tuple
 
 from fastapi import FastAPI, Request
-from opentelemetry import metrics
+from opentelemetry import logs as otel_logs, metrics
 from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
 from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
 from opentelemetry.logs import SeverityNumber
@@ -30,15 +31,24 @@ from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+from opentelemetry.sdk.metrics.view import ExplicitBucketHistogramAggregation, View
 from opentelemetry.sdk.resources import Resource
 
 logger = logging.getLogger("eventora.telemetry")
+# Dedicated logger always at INFO so request logs stream cleanly regardless of Uvicorn root level
+_req_logger = logging.getLogger("eventora.requests")
+_req_logger.setLevel(logging.INFO)
 
 # Keep sliding window to 5 minutes and emit at most top N IPs per export cycle
 # so Prometheus active series remain strictly bounded even during traffic spikes.
 _IP_WINDOW_SECONDS = 300.0
 _MAX_TRACKED_IPS = 30
 _MAX_DEQUE_EVENTS = 25000
+
+_OID_RE = re.compile(r"/[0-9a-fA-F]{24}(?=/|$)")
+_UUID_RE = re.compile(r"/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?=/|$)")
+
+_IGNORED_LOG_PREFIXES = ("opentelemetry", "urllib3", "httpcore", "httpx", "hpack")
 
 _ip_lock = threading.Lock()
 _ip_events: Deque[Tuple[float, str, str]] = deque(maxlen=_MAX_DEQUE_EVENTS)
@@ -62,17 +72,24 @@ class _OTelLoggingHandler(logging.Handler):
         self._otel_logger = otel_logger
 
     def emit(self, record: logging.LogRecord) -> None:
+        if record.name.startswith(_IGNORED_LOG_PREFIXES):
+            return
         with suppress(Exception):
             sev = self._SEVERITY_MAP.get(record.levelno, SeverityNumber.INFO)
+            attrs: Dict[str, Any] = {
+                "logger.name": record.name,
+                "level": record.levelname.lower(),
+            }
+            for k in ("method", "endpoint", "path", "status_code", "status_class", "latency_ms", "client_ip", "user_agent"):
+                val = getattr(record, k, None)
+                if val is not None:
+                    attrs[k] = val
             self._otel_logger.emit(
                 timestamp=int(record.created * 1_000_000_000),
                 severity_number=sev,
                 severity_text=record.levelname,
                 body=self.format(record),
-                attributes={
-                    "logger.name": record.name,
-                    "level": record.levelname.lower(),
-                },
+                attributes=attrs,
             )
 
 
@@ -106,12 +123,13 @@ def _extract_client_ip(request: Request) -> str:
 
 
 def _resolve_route_template(request: Request) -> str:
-    """Return parameterized FastAPI route path (avoid high cardinality IDs)."""
+    """Return clean parameterized route path without raw Mongo ObjectIds or UUIDs."""
     route = request.scope.get("route")
     route_path = getattr(route, "path", None)
-    if isinstance(route_path, str) and route_path:
-        return route_path
-    return request.url.path[:120]
+    raw = route_path if (isinstance(route_path, str) and route_path) else request.url.path
+    normalized = _OID_RE.sub("/{id}", raw)
+    normalized = _UUID_RE.sub("/{uuid}", normalized)
+    return normalized[:120]
 
 
 def _record_ip_event(client_ip: str, status_class: str) -> None:
@@ -159,7 +177,7 @@ def setup_grafana_telemetry(
 ) -> bool:
     """
     Initialize OpenTelemetry OTLP metrics & log pushing to Grafana Cloud and
-    install lightweight ASGI timing/status/IP middleware on `app`.
+    install lightweight ASGI timing/status/IP/logging middleware on `app`.
     Returns True if exporters were configured, False when disabled (e.g. local/CI tests).
     """
     global _telemetry_initialized
@@ -187,7 +205,17 @@ def setup_grafana_telemetry(
             metric_exporter,
             export_interval_millis=5000,
         )
-        meter_provider = MeterProvider(resource=resource_attrs, metric_readers=[reader])
+        latency_view = View(
+            instrument_name="uti.http.request.duration",
+            aggregation=ExplicitBucketHistogramAggregation(
+                boundaries=[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
+            ),
+        )
+        meter_provider = MeterProvider(
+            resource=resource_attrs,
+            metric_readers=[reader],
+            views=[latency_view],
+        )
         metrics.set_meter_provider(meter_provider)
 
         meter = metrics.get_meter("uti.backend.apm", "1.0.0")
@@ -214,20 +242,25 @@ def setup_grafana_telemetry(
             unit="1",
         )
 
-        # OTLP structured log exporter -> Grafana Cloud Loki
+        # OTLP structured log exporter -> Grafana Cloud Loki (2s fast flush for live tail)
         log_exporter = OTLPLogExporter(
             endpoint=f"{base_ep}/v1/logs",
             headers=headers,
             timeout=5,
         )
         log_provider = LoggerProvider(resource=resource_attrs)
-        log_provider.add_log_record_processor(BatchLogRecordProcessor(log_exporter))
-        root_logger = logging.getLogger()
-        otel_log_handler = _OTelLoggingHandler(
-            log_provider.get_logger("uti.backend.logs", "1.0.0"),
-            level=logging.INFO,
+        log_provider.add_log_record_processor(
+            BatchLogRecordProcessor(log_exporter, schedule_delay_millis=2000, max_export_batch_size=128)
         )
-        root_logger.addHandler(otel_log_handler)
+        otel_logs.set_logger_provider(log_provider)
+        otel_logger = log_provider.get_logger("uti.backend.logs", "1.0.0")
+        otel_log_handler = _OTelLoggingHandler(otel_logger, level=logging.INFO)
+
+        # Attach directly to request logger (always captures live requests) and root logger (errors/app logs)
+        _req_logger.propagate = False
+        _req_logger.addHandler(otel_log_handler)
+        root_logger = logging.getLogger()
+        root_logger.addHandler(_OTelLoggingHandler(otel_logger, level=logging.WARNING))
     except Exception as exc:
         logger.warning(f"Grafana OTLP setup skipped: {exc}")
         return False
@@ -243,12 +276,15 @@ def setup_grafana_telemetry(
         finally:
             with suppress(Exception):
                 elapsed = max(0.0, time.perf_counter() - start)
+                latency_ms = round(elapsed * 1000.0, 1)
                 endpoint = _resolve_route_template(request)
+                raw_path = (request.url.path or "/")[:180]
                 method = (request.method or "GET").upper()
                 status_class = f"{status_code // 100}xx"
                 client_ip = _extract_client_ip(request)
+                user_agent = (request.headers.get("user-agent") or "")[:80]
 
-                # Exclude /health polling pings from polluting RPS/availability SLOs
+                # Exclude /health polling pings from polluting RPS/availability/request stream
                 if endpoint not in ("/health", "/api/health"):
                     req_counter.add(
                         1,
@@ -268,23 +304,24 @@ def setup_grafana_telemetry(
                         },
                     )
                     _record_ip_event(client_ip, status_class)
+
+                    log_extra = {
+                        "method": method,
+                        "endpoint": endpoint,
+                        "path": raw_path,
+                        "status_code": status_code,
+                        "status_class": status_class,
+                        "latency_ms": latency_ms,
+                        "client_ip": client_ip,
+                        "user_agent": user_agent,
+                    }
+                    msg = f"[{status_code}] {method} {raw_path} · {latency_ms}ms · ip={client_ip}"
                     if status_code >= 500:
-                        logger.error(
-                            "HTTP %s on %s %s from %s (%.1fms)",
-                            status_code,
-                            method,
-                            endpoint,
-                            client_ip,
-                            elapsed * 1000.0,
-                        )
-                    elif elapsed >= 2.0:
-                        logger.warning(
-                            "Slow request HTTP %s on %s %s (%.1fms)",
-                            status_code,
-                            method,
-                            endpoint,
-                            elapsed * 1000.0,
-                        )
+                        _req_logger.error(msg, extra=log_extra)
+                    elif status_code >= 400 or elapsed >= 1.5:
+                        _req_logger.warning(msg, extra=log_extra)
+                    else:
+                        _req_logger.info(msg, extra=log_extra)
 
     _telemetry_initialized = True
     return True

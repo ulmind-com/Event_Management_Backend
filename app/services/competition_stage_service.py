@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from typing import Optional, Dict, Any, List, Tuple
 from bson import ObjectId
 from fastapi import HTTPException
+from app.services.competition_lifecycle import dedupe_id_variants
 
 from app.core.database import (
     competition_collection,
@@ -81,7 +82,7 @@ class CompetitionStageService:
                 matches.extend([comp["_id"], str(comp["_id"])])
             if comp.get("id"):
                 matches.extend([comp["id"], str(comp["id"])])
-        return list({str(x): x for x in matches}.values())
+        return dedupe_id_variants(matches)
 
     @staticmethod
     def _extract_submission_media(sub: Optional[Dict[str, Any]]) -> Dict[str, Any]:

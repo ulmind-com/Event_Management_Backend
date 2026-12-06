@@ -15,7 +15,7 @@ and real-time status is queryable via public & admin APIs.
 """
 
 from datetime import datetime, timezone, date
-from typing import Optional, Dict, Any, Tuple
+from typing import Optional, Dict, Any, Tuple, List, Sequence
 from bson import ObjectId
 from fastapi import HTTPException
 import logging
@@ -33,6 +33,21 @@ def safe_object_id(id_str: Any) -> Optional[ObjectId]:
         return ObjectId(str(id_str).strip())
     except Exception:
         return None
+
+
+def dedupe_id_variants(values: Sequence[Any]) -> List[Any]:
+    """
+    Deduplicates MongoDB ID candidates while preserving distinct BSON types
+    (both `str` and `ObjectId` versions of the same hex ID remain present).
+    """
+    seen: Dict[Tuple[str, str], Any] = {}
+    for val in values:
+        if val is None or val == "":
+            continue
+        key = (type(val).__name__, str(val))
+        if key not in seen:
+            seen[key] = val
+    return list(seen.values())
 
 
 def parse_to_utc(val: Any) -> Optional[datetime]:

@@ -4,6 +4,7 @@ from bson import ObjectId
 from app.core.cache import FastCache
 from app.core.database import judge_feedback_collection, competition_collection, leaderboard_result_collection
 from app.services.competition_stage_service import CompetitionStageService
+from app.services.competition_lifecycle import dedupe_id_variants
 from app.services.competition_round_service import (
     CompetitionRoundService,
     is_public_leaderboard_enabled,
@@ -46,7 +47,7 @@ async def get_public_final_present_participants(comp_id: str, category: Optional
         if comp.get("_id"):
             comp_matches.append(comp["_id"])
             comp_matches.append(str(comp["_id"]))
-        comp_matches = list({str(x): x for x in comp_matches}.values())
+        comp_matches = dedupe_id_variants(comp_matches)
 
         # Fetch registrations
         all_regs = await competition_registration_collection.find({

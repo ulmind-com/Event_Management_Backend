@@ -42,6 +42,7 @@ from app.schemas.attendance import (
 from app.core.websocket import ws_manager
 from app.services.cloudinary_srv import upload_image, upload_audio
 from app.services.audio_validator import AudioValidator
+from app.services.competition_lifecycle import dedupe_id_variants
 
 
 def _invalidate_comp_public_caches(comp_id: str) -> None:
@@ -1601,7 +1602,7 @@ async def list_competition_participants(
     if comp.get("_id"):
         comp_match.append(comp["_id"])
         comp_match.append(str(comp["_id"]))
-    comp_match = list({str(x): x for x in comp_match}.values())
+    comp_match = dedupe_id_variants(comp_match)
 
     query: Dict[str, Any] = {"competition_id": {"$in": comp_match}}
     if status and status != "ALL":
@@ -2174,15 +2175,15 @@ async def admin_upload_participant_music(
         raise HTTPException(status_code=404, detail="Competition not found")
 
     c_str = str(comp["_id"])
-    comp_matches: List[Any] = [c_str, str(comp_id)]
+    comp_matches: List[Any] = [c_str, str(comp_id), comp.get("_id")]
     if ObjectId.is_valid(c_str):
         comp_matches.append(ObjectId(c_str))
-    comp_matches = list({str(x): x for x in comp_matches}.values())
+    if ObjectId.is_valid(comp_id):
+        comp_matches.append(ObjectId(comp_id))
+    comp_matches = dedupe_id_variants(comp_matches)
 
     r_oid = safe_object_id(reg_id)
-    reg_id_variants: List[Any] = [str(reg_id)]
-    if r_oid:
-        reg_id_variants.append(r_oid)
+    reg_id_variants: List[Any] = dedupe_id_variants([str(reg_id).strip(), r_oid])
 
     reg = await competition_registration_collection.find_one({
         "_id": {"$in": reg_id_variants},
@@ -2195,6 +2196,33 @@ async def admin_upload_participant_music(
             "$or": [{"activity_id": {"$in": comp_matches}}, {"competition_id": {"$in": comp_matches}}],
         })
         is_legacy_reg = bool(reg)
+    if not reg:
+        # Fallback if reg_id matches a submission_id stored on a registration or submission document
+        reg = await competition_registration_collection.find_one({
+            "submission_id": {"$in": reg_id_variants},
+            "competition_id": {"$in": comp_matches},
+        })
+    if not reg:
+        sub_fallback = await competition_submission_collection.find_one({
+            "_id": {"$in": reg_id_variants},
+            "competition_id": {"$in": comp_matches},
+        })
+        if sub_fallback and sub_fallback.get("user_email"):
+            sub_email = str(sub_fallback["user_email"]).strip()
+            reg = await competition_registration_collection.find_one({
+                "competition_id": {"$in": comp_matches},
+                "user_email": {"$regex": f"^{re.escape(sub_email)}$", "$options": "i"},
+            })
+            if not reg:
+                reg = {
+                    "_id": sub_fallback["_id"],
+                    "user_email": sub_email,
+                    "user_name": sub_fallback.get("user_name"),
+                    "category": sub_fallback.get("category"),
+                    "date_of_birth": sub_fallback.get("date_of_birth"),
+                    "age": sub_fallback.get("age"),
+                    "_is_submission_fallback": True,
+                }
     if not reg:
         raise HTTPException(status_code=404, detail="Participant registration not found")
 
@@ -2303,18 +2331,19 @@ async def admin_upload_participant_music(
         sub_id = str(res.inserted_id)
 
     # Synchronize registration document & live stage performer if currently on stage
-    target_reg_col = registration_collection if is_legacy_reg else competition_registration_collection
-    await target_reg_col.update_one(
-        {"_id": reg["_id"]},
-        {
-            "$set": {
-                "submission_id": sub_id,
-                "submission_url": primary_sub_url,
-                "audio_url": primary_audio_url,
-                "updated_at": now_utc,
-            }
-        },
-    )
+    if not reg.get("_is_submission_fallback"):
+        target_reg_col = registration_collection if is_legacy_reg else competition_registration_collection
+        await target_reg_col.update_one(
+            {"_id": reg["_id"]},
+            {
+                "$set": {
+                    "submission_id": sub_id,
+                    "submission_url": primary_sub_url,
+                    "audio_url": primary_audio_url,
+                    "updated_at": now_utc,
+                }
+            },
+        )
     try:
         live_curr = (comp.get("live_stage") or {}).get("current_performer") or {}
         if (live_curr.get("user_email") or "").strip().lower() == user_email.lower():
@@ -2544,7 +2573,7 @@ async def get_competition_attendance(comp_id: str, admin: dict = Depends(get_cur
     if comp.get("_id"):
         comp_match.append(comp["_id"])
         comp_match.append(str(comp["_id"]))
-    comp_match = list({str(x): x for x in comp_match}.values())
+    comp_match = dedupe_id_variants(comp_match)
 
     # Fetch all registrations (support up to 5000 participants)
     regs = await competition_registration_collection.find(
@@ -2695,7 +2724,7 @@ async def update_participant_attendance(
     if comp.get("_id"):
         comp_match.append(comp["_id"])
         comp_match.append(str(comp["_id"]))
-    comp_match = list({str(x): x for x in comp_match}.values())
+    comp_match = dedupe_id_variants(comp_match)
 
     clean_id = str(reg_id).strip()
     reg_query: Dict[str, Any] = {
@@ -2839,7 +2868,7 @@ async def bulk_update_attendance(
     if comp.get("_id"):
         comp_match.append(comp["_id"])
         comp_match.append(str(comp["_id"]))
-    comp_match = list({str(x): x for x in comp_match}.values())
+    comp_match = dedupe_id_variants(comp_match)
 
     is_present = bool(req.is_present)
     stat = req.attendance_status or ("PRESENT" if is_present else "ABSENT")

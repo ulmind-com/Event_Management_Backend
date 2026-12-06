@@ -154,6 +154,9 @@ def upload_audio(
         logger.error("Cloudinary credentials not configured in settings.")
         return None
 
+    # Ensure raw bytes/bytearray are seekable streams across multi-strategy fallbacks
+    stream = io.BytesIO(file_data) if isinstance(file_data, (bytes, bytearray)) else file_data
+
     clean_filename = os.path.basename(filename) if filename else None
     base_options: dict[str, Any] = {
         "folder": folder,
@@ -166,9 +169,9 @@ def upload_audio(
 
     # Strategy 1: Transcode uploaded audio (WhatsApp .opus/.ogg/.aac/.m4a/.amr/etc.) into universal MP3
     try:
-        if hasattr(file_data, "seek"):
+        if hasattr(stream, "seek"):
             try:
-                file_data.seek(0)
+                stream.seek(0)
             except Exception:
                 pass
         transcode_opts = {
@@ -176,7 +179,7 @@ def upload_audio(
             "format": "mp3",
             "audio_codec": "mp3",
         }
-        response = cloudinary.uploader.upload(file_data, **transcode_opts)
+        response = cloudinary.uploader.upload(stream, **transcode_opts)
         secure_url = response.get("secure_url")
         if secure_url and is_valid_cloudinary_url(secure_url):
             logger.info(f"Audio uploaded & normalized to MP3 on Cloudinary: {secure_url}")
@@ -186,12 +189,12 @@ def upload_audio(
 
     # Strategy 2: Native video/audio resource upload without forced transcode
     try:
-        if hasattr(file_data, "seek"):
+        if hasattr(stream, "seek"):
             try:
-                file_data.seek(0)
+                stream.seek(0)
             except Exception:
                 pass
-        response = cloudinary.uploader.upload(file_data, **base_options)
+        response = cloudinary.uploader.upload(stream, **base_options)
         secure_url = response.get("secure_url")
         if secure_url and is_valid_cloudinary_url(secure_url):
             return secure_url
@@ -199,5 +202,5 @@ def upload_audio(
         logger.warning(f"Cloudinary native audio upload failed ({exc}); falling back to raw storage...")
 
     # Strategy 3: Ultimate fallback to raw storage
-    return upload_image(file_data, folder=folder, resource_type="raw", filename=filename)
+    return upload_image(stream, folder=folder, resource_type="raw", filename=filename)
 

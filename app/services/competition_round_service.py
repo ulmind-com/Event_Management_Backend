@@ -15,6 +15,7 @@ from typing import List, Dict, Any, Optional
 from datetime import datetime, timezone
 from bson import ObjectId
 import logging
+from app.services.competition_lifecycle import dedupe_id_variants
 
 from app.core.database import (
     competition_collection,
@@ -70,7 +71,7 @@ class CompetitionRoundService:
             if comp_doc.get("id"):
                 matches.append(comp_doc["id"])
                 matches.append(str(comp_doc["id"]))
-        return list({str(x): x for x in matches}.values())
+        return dedupe_id_variants(matches)
 
     @classmethod
     async def get_competition_or_404(cls, comp_id: str) -> Dict[str, Any]:

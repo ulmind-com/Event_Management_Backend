@@ -50,6 +50,8 @@ def _invalidate_comp_public_caches(comp_id: str) -> None:
     from app.core.cache import FastCache
     for prefix in (
         f"pub_lb_{comp_id}",
+        f"pub_rounds_{comp_id}",
+        f"pub_rc_{comp_id}",
         f"act_comp_{comp_id}",
         "act_comps_",
         f"pub_live_stage_{comp_id}",

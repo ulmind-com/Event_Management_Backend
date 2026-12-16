@@ -1,3 +1,4 @@
+import asyncio
 from fastapi import APIRouter, HTTPException, Depends, Query
 from typing import Optional, List, Dict, Any
 from bson import ObjectId
@@ -459,37 +460,95 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
     
     return {"message": "Vote submitted successfully", "round_number": target_round}
 
+def _paginate_leaderboard_payload(
+    payload: Dict[str, Any],
+    skip: int = 0,
+    limit: Optional[int] = None,
+    include_categories: bool = True,
+) -> Dict[str, Any]:
+    """Slice a cached leaderboard payload without recomputing rankings or mutating the cache."""
+    res = dict(payload)
+    full_lb = list(payload.get("leaderboard") or [])
+    total = len(full_lb)
+    if limit is not None:
+        sliced = full_lb[skip : skip + limit]
+    elif skip > 0:
+        sliced = full_lb[skip:]
+    else:
+        sliced = full_lb
+
+    res["leaderboard"] = sliced
+    res["total"] = total
+    res["skip"] = skip
+    res["limit"] = limit
+    res["has_more"] = (skip + len(sliced)) < total
+    if not include_categories:
+        res["category_leaderboards"] = {}
+    return res
+
+
 @router.get("/competitions/{comp_id}/rounds")
 async def get_public_competition_rounds(comp_id: str):
     """
     Public API: Returns all configured rounds and their statuses for a competition.
     Shows the round progression (e.g. Round 1 / Prelims -> Round 2 / Semi-Finals -> Round 3 / Finals).
     """
-    return await CompetitionRoundService.get_rounds(comp_id)
+    return await FastCache.cached_or_fetch(
+        f"pub_rounds_{comp_id}",
+        15,
+        lambda: CompetitionRoundService.get_rounds(comp_id),
+    )
 
 @router.get("/competitions/{comp_id}/rounds/{round_number}/leaderboard")
 async def get_public_round_leaderboard(
     comp_id: str,
     round_number: int,
-    category: Optional[str] = Query(None)
+    category: Optional[str] = Query(None),
+    skip: int = Query(0, ge=0),
+    limit: Optional[int] = Query(None, ge=1, le=500),
+    include_categories: bool = Query(True),
 ):
     """
-    Public API: Returns the independent official or provisional leaderboard for a specific round (1st, 2nd, 3rd place).
+    Public API: Returns the independent official or provisional leaderboard for a specific round (1st, 2nd, 3rd place),
+    with high-speed in-memory caching and optional pagination.
     """
-    return await CompetitionRoundService.get_round_leaderboard(
-        comp_id, round_number=round_number, category=category, public_view=True
+    payload = await FastCache.cached_or_fetch(
+        f"pub_lb_{comp_id}_{category or ''}_r{round_number}",
+        6,
+        lambda: CompetitionRoundService.get_round_leaderboard(
+            comp_id, round_number=round_number, category=category, public_view=True
+        ),
     )
+    return _paginate_leaderboard_payload(payload, skip=skip, limit=limit, include_categories=include_categories)
 
 @router.get("/competitions/{comp_id}/rounds/{round_number}/contestants")
 async def get_public_round_contestants(
     comp_id: str,
     round_number: int,
-    category: Optional[str] = Query(None)
+    category: Optional[str] = Query(None),
+    skip: int = Query(0, ge=0),
+    limit: Optional[int] = Query(None, ge=1, le=500),
 ):
     """
-    Public API: Returns the list of qualified contestants for a specific round.
+    Public API: Returns the list of qualified contestants for a specific round with optional pagination.
     """
-    return await CompetitionRoundService.get_round_contestants(comp_id, round_number=round_number, category=category)
+    res = await FastCache.cached_or_fetch(
+        f"pub_rc_{comp_id}_{category or ''}_r{round_number}",
+        10,
+        lambda: CompetitionRoundService.get_round_contestants(comp_id, round_number=round_number, category=category),
+    )
+    if limit is None and skip == 0:
+        return res
+    out = dict(res)
+    contestants = list(res.get("contestants") or [])
+    total = len(contestants)
+    sliced = contestants[skip : skip + limit] if limit is not None else contestants[skip:]
+    out["contestants"] = sliced
+    out["total"] = total
+    out["skip"] = skip
+    out["limit"] = limit
+    out["has_more"] = (skip + len(sliced)) < total
+    return out
 
 async def _calc_provisional_leaderboard(
     comp_id: str,
@@ -622,57 +681,105 @@ async def _calc_provisional_leaderboard(
     participants_data = []
     max_audience_votes = 0
 
+    emails = list(participants_map.keys())
+    all_votes_docs, all_score_docs, user_docs = await asyncio.gather(
+        audience_vote_collection.find(
+            {"competition_id": {"$in": [comp_id, str(comp_id)]}},
+            {"participant_id": 1, "submission_id": 1, "voting_power": 1},
+        ).to_list(length=50000),
+        judge_score_collection.find(
+            {"competition_id": comp_id},
+            {"participant_id": 1, "user_email": 1, "submission_id": 1, "total_score": 1, "scores": 1},
+        ).to_list(length=20000),
+        user_collection.find(
+            {"email": {"$in": emails}},
+            {
+                "email": 1,
+                "full_name": 1,
+                "name": 1,
+                "profile_photo": 1,
+                "is_verified": 1,
+                "is_id_verified": 1,
+                "is_govt_id_verified": 1,
+                "verified_badge": 1,
+                "verified_tick": 1,
+                "kyc_status": 1,
+            },
+        ).to_list(length=max(len(emails) * 2, 10))
+        if emails
+        else asyncio.sleep(0, result=[]),
+    )
+
+    users_by_email: Dict[str, Dict[str, Any]] = {
+        u.get("email"): u for u in user_docs if u.get("email")
+    }
+
+    # Pre-index submission_id -> owner emails so each vote/score doc maps cleanly without N+1 queries
+    sub_to_emails: Dict[str, List[str]] = {}
+    for email, p_info in participants_map.items():
+        sid = p_info.get("submission_id") or ""
+        if sid:
+            sub_to_emails.setdefault(sid, []).append(email)
+
+    votes_by_email: Dict[str, int] = {}
+    for v in all_votes_docs:
+        power = int(v.get("voting_power", 1) or 0)
+        pid = v.get("participant_id")
+        v_sid = str(v.get("submission_id") or "")
+        matched_emails = set()
+        if pid in participants_map:
+            matched_emails.add(pid)
+        if pid and pid in sub_to_emails:
+            matched_emails.update(sub_to_emails[pid])
+        if v_sid and v_sid in sub_to_emails:
+            matched_emails.update(sub_to_emails[v_sid])
+        for target_email in matched_emails:
+            votes_by_email[target_email] = votes_by_email.get(target_email, 0) + power
+
+    scores_by_email: Dict[str, List[float]] = {}
+    for s in all_score_docs:
+        val: Optional[float] = None
+        if s.get("total_score") is not None and s.get("total_score") > 0:
+            val = float(s["total_score"])
+        elif s.get("scores") and isinstance(s["scores"], dict):
+            val = float(sum(s["scores"].values()))
+        if val is None:
+            continue
+        matched_emails = set()
+        for k in (s.get("participant_id"), s.get("user_email")):
+            if k in participants_map:
+                matched_emails.add(k)
+        s_sid = str(s.get("submission_id") or "")
+        if s_sid and s_sid in sub_to_emails:
+            matched_emails.update(sub_to_emails[s_sid])
+        for target_email in matched_emails:
+            scores_by_email.setdefault(target_email, []).append(val)
+
+    lb_score_by_key: Dict[str, float] = {}
+    for lb in lb_docs:
+        score_val = float(lb.get("total_score") or lb.get("score") or 0.0)
+        for k in (lb.get("participant_id"), lb.get("email"), lb.get("submission_id")):
+            if k:
+                k_str = str(k)
+                if k_str not in lb_score_by_key:
+                    lb_score_by_key[k_str] = score_val
+
     for email, p_info in participants_map.items():
         sub_id = p_info.get("submission_id") or ""
-
-        # Aggregate audience votes by participant_id or sub_id
-        vote_match = [{"participant_id": email}]
-        if sub_id:
-            vote_match.append({"participant_id": sub_id})
-            vote_match.append({"submission_id": sub_id})
-        pipeline = [
-            {"$match": {"competition_id": {"$in": [comp_id, str(comp_id)]}, "$or": vote_match}},
-            {"$group": {"_id": None, "total": {"$sum": "$voting_power"}}}
-        ]
-        agg_res = await audience_vote_collection.aggregate(pipeline).to_list(1)
-        votes = int(agg_res[0]["total"]) if agg_res else 0
+        votes = votes_by_email.get(email, 0)
         if votes > max_audience_votes:
             max_audience_votes = votes
 
-        # Calculate average judge score (matches submission_id, participant_id, or user_email)
-        score_match = [{"participant_id": email}, {"user_email": email}]
-        if sub_id:
-            score_match.append({"submission_id": sub_id})
-        scores = await judge_score_collection.find({
-            "competition_id": comp_id,
-            "$or": score_match
-        }).to_list(length=100)
-
-        total_judge = 0.0
-        if scores:
-            score_sums = []
-            for s in scores:
-                if s.get("total_score") is not None and s.get("total_score") > 0:
-                    score_sums.append(float(s["total_score"]))
-                elif s.get("scores") and isinstance(s["scores"], dict):
-                    score_sums.append(float(sum(s["scores"].values())))
-            if score_sums:
-                total_judge = sum(score_sums) / len(score_sums)
-
-        # Fallback to score saved in leaderboard_result_collection if judge_scores empty
+        score_sums = scores_by_email.get(email, [])
+        total_judge = (sum(score_sums) / len(score_sums)) if score_sums else 0.0
         if total_judge == 0.0:
-            lb_match = [{"participant_id": email}, {"email": email}]
-            if sub_id:
-                lb_match.append({"submission_id": sub_id})
-            existing_lb = await leaderboard_result_collection.find_one({
-                "competition_id": comp_id,
-                "$or": lb_match
-            })
-            if existing_lb:
-                total_judge = float(existing_lb.get("total_score") or existing_lb.get("score") or 0.0)
+            total_judge = (
+                lb_score_by_key.get(email)
+                or (lb_score_by_key.get(sub_id) if sub_id else None)
+                or 0.0
+            )
 
-        # Look up user name and avatar
-        user_doc = await user_collection.find_one({"email": email}) or {}
+        user_doc = users_by_email.get(email) or {}
         display_name = (
             user_doc.get("full_name")
             or user_doc.get("name")
@@ -744,11 +851,15 @@ async def _calc_provisional_leaderboard(
 async def provisional_leaderboard(
     comp_id: str,
     category: Optional[str] = Query(None),
-    round_number: Optional[int] = Query(None)
+    round_number: Optional[int] = Query(None),
+    skip: int = Query(0, ge=0),
+    limit: Optional[int] = Query(None, ge=1, le=500),
+    include_categories: bool = Query(True),
 ):
-    """Returns the real-time provisional leaderboard calculated by the ranking service, supporting round and category filtering with high-speed in-memory caching."""
-    return await FastCache.cached_or_fetch(
+    """Returns the real-time provisional leaderboard calculated by the ranking service, supporting round, category, and pagination with high-speed in-memory caching."""
+    payload = await FastCache.cached_or_fetch(
         f"pub_lb_{comp_id}_{category or ''}_{round_number or ''}",
         6,
-        lambda: _calc_provisional_leaderboard(comp_id, category, round_number)
+        lambda: _calc_provisional_leaderboard(comp_id, category, round_number),
     )
+    return _paginate_leaderboard_payload(payload, skip=skip, limit=limit, include_categories=include_categories)

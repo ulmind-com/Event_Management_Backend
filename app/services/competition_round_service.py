@@ -506,18 +506,14 @@ class CompetitionRoundService:
 
             is_p = bool(r.get("is_present", False) or r.get("attendance_status") == "PRESENT")
 
-            participants_data.append({
+            entry: Dict[str, Any] = {
                 "participant_id": em,
                 "email": em,
-                "user_email": em,
                 "name": name,
                 "profile_photo": photo,
-                "avatar": photo,
                 "category": p_cat,
                 "judge_score": avg_judge_score,
                 "judge_score_count": len(p_scores),
-                "judge_details": p_judge_details,
-                "comments": p_comments,
                 "audience_votes": p_votes,
                 "is_verified": is_v,
                 "verified_badge": is_v,
@@ -526,8 +522,14 @@ class CompetitionRoundService:
                 "attendance_status": r.get("attendance_status", "PRESENT" if is_p else "ABSENT"),
                 "registration_id": str(r["_id"]),
                 "registration_reference": r.get("registration_reference") or f"CRG-{str(r['_id'])[:8]}",
-                "round_status": r.get("round_status", "QUALIFIED")
-            })
+                "round_status": r.get("round_status", "QUALIFIED"),
+            }
+            if not public_view:
+                entry["user_email"] = em
+                entry["avatar"] = photo
+                entry["judge_details"] = p_judge_details
+                entry["comments"] = p_comments
+            participants_data.append(entry)
 
         # Calculate round leaderboard
         leaderboard = RankingService.calculate_leaderboard(

@@ -54,6 +54,8 @@ def _invalidate_comp_public_caches(comp_id: str) -> None:
         "act_comps_",
         f"pub_live_stage_{comp_id}",
         f"pub_final_parts_{comp_id}",
+        "public_competitions_",
+        "public_live_",
     ):
         FastCache.delete(prefix)
 from app.services.audit import log_admin_action

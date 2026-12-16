@@ -26,6 +26,7 @@ from app.core.database import (
     competition_submission_collection,
     audience_vote_collection,
 )
+from app.core.cache import FastCache
 from app.services.competition_lifecycle import evaluate_competition_registration_status
 from app.services.competition_stage_service import CompetitionStageService
 
@@ -221,48 +222,51 @@ async def get_live_feed():
     * **live_events**: Broadcast / streaming events that are published and visible.
     * **live_competitions**: Competitions that are published and currently running.
     """
-    now = datetime.now(timezone.utc)
+    async def _f():
+        now = datetime.now(timezone.utc)
 
-    # ── Live Events ──────────────────────────────────────────────────────
-    live_events_raw = await live_event_collection.find(
-        {"is_published": True, "is_visible": True}
-    ).sort("display_order", 1).to_list(length=50)
+        # ── Live Events ──────────────────────────────────────────────────
+        live_events_raw = await live_event_collection.find(
+            {"is_published": True, "is_visible": True}
+        ).sort("display_order", 1).to_list(length=50)
 
-    live_events = []
-    for le in live_events_raw:
-        le = _sanitise_id(le)
-        _strip_private(le, PRIVATE_EVENT_FIELDS)
+        live_events = []
+        for le in live_events_raw:
+            le = _sanitise_id(le)
+            _strip_private(le, PRIVATE_EVENT_FIELDS)
 
-        # Optionally filter by scheduled window if both dates exist and are parseable
-        sched_start = _parse_to_utc(le.get("scheduled_start") or le.get("start_time"))
-        sched_end = _parse_to_utc(le.get("scheduled_end") or le.get("end_time"))
-        if sched_start and sched_end:
-            if not (sched_start <= now <= sched_end):
-                continue  # Outside broadcast window
+            # Optionally filter by scheduled window if both dates exist and are parseable
+            sched_start = _parse_to_utc(le.get("scheduled_start") or le.get("start_time"))
+            sched_end = _parse_to_utc(le.get("scheduled_end") or le.get("end_time"))
+            if sched_start and sched_end:
+                if not (sched_start <= now <= sched_end):
+                    continue  # Outside broadcast window
 
-        live_events.append(le)
+            live_events.append(le)
 
-    # ── Live Competitions ────────────────────────────────────────────────
-    comp_query = _build_live_competition_query(now)
-    live_comps_raw = await competition_collection.find(comp_query).sort(
-        "created_at", -1
-    ).to_list(length=50)
+        # ── Live Competitions ────────────────────────────────────────────
+        comp_query = _build_live_competition_query(now)
+        live_comps_raw = await competition_collection.find(comp_query).sort(
+            "created_at", -1
+        ).to_list(length=50)
 
-    live_competitions = []
-    for comp in live_comps_raw:
-        comp = _sanitise_id(comp)
-        _strip_private(comp, PRIVATE_COMP_FIELDS)
-        _add_competition_live_status(comp, now)
-        live_competitions.append(comp)
+        live_competitions = []
+        for comp in live_comps_raw:
+            comp = _sanitise_id(comp)
+            _strip_private(comp, PRIVATE_COMP_FIELDS)
+            _add_competition_live_status(comp, now)
+            live_competitions.append(comp)
 
-    return {
-        "timestamp": now.isoformat(),
-        "live_events": live_events,
-        "live_events_count": len(live_events),
-        "live_competitions": live_competitions,
-        "live_competitions_count": len(live_competitions),
-        "total_live": len(live_events) + len(live_competitions),
-    }
+        return {
+            "timestamp": now.isoformat(),
+            "live_events": live_events,
+            "live_events_count": len(live_events),
+            "live_competitions": live_competitions,
+            "live_competitions_count": len(live_competitions),
+            "total_live": len(live_events) + len(live_competitions),
+        }
+
+    return await FastCache.cached_or_fetch("public_live_feed", 5, _f)
 
 
 # ── GET /live/events  ────────────────────────────────────────────────────────
@@ -482,7 +486,11 @@ async def get_live_competition_detail(comp_id: str):
 )
 async def get_live_competition_stage(comp_id: str):
     """Public real-time view of current on-stage performer for live competitions."""
-    return await CompetitionStageService.get_public_stage_status(comp_id)
+    return await FastCache.cached_or_fetch(
+        f"pub_live_stage_{comp_id}",
+        3,
+        lambda: CompetitionStageService.get_public_stage_status(comp_id),
+    )
 
 
 
@@ -532,25 +540,28 @@ async def get_live_summary():
     Lightweight endpoint returning only counts – ideal for polling or
     frontend badge indicators (e.g. "3 Live Now").
     """
-    now = datetime.now(timezone.utc)
+    async def _f():
+        now = datetime.now(timezone.utc)
 
-    live_events_count = await live_event_collection.count_documents(
-        {"is_published": True, "is_visible": True}
-    )
+        live_events_count = await live_event_collection.count_documents(
+            {"is_published": True, "is_visible": True}
+        )
 
-    comp_query = _build_live_competition_query(now)
-    live_competitions_count = await competition_collection.count_documents(comp_query)
+        comp_query = _build_live_competition_query(now)
+        live_competitions_count = await competition_collection.count_documents(comp_query)
 
-    voting_open_count = await competition_collection.count_documents({
-        **comp_query,
-        "audience_voting_enabled": True,
-        "voting_status": "OPEN",
-    })
+        voting_open_count = await competition_collection.count_documents({
+            **comp_query,
+            "audience_voting_enabled": True,
+            "voting_status": "OPEN",
+        })
 
-    return {
-        "timestamp": now.isoformat(),
-        "live_events_count": live_events_count,
-        "live_competitions_count": live_competitions_count,
-        "voting_open_count": voting_open_count,
-        "total_live": live_events_count + live_competitions_count,
-    }
+        return {
+            "timestamp": now.isoformat(),
+            "live_events_count": live_events_count,
+            "live_competitions_count": live_competitions_count,
+            "voting_open_count": voting_open_count,
+            "total_live": live_events_count + live_competitions_count,
+        }
+
+    return await FastCache.cached_or_fetch("public_live_summary", 5, _f)

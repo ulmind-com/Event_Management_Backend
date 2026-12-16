@@ -253,47 +253,60 @@ async def get_homepage():
 @router.get("/homepage-sections", tags=["public"])
 async def get_public_homepage_sections():
     """Returns homepage sections with order, category and enabled state."""
-    sections = await get_or_initialize_homepage_sections()
-    return sections
+    return await FastCache.cached_or_fetch(
+        "public_homepage_sections", 30, get_or_initialize_homepage_sections
+    )
 
 @router.get("/sponsor-popup", tags=["public"])
 async def get_public_sponsor_popup():
-    settings = await website_settings_collection.find_one({"_type": "settings"})
-    popup = (settings or {}).get("sponsor_popup")
-    return popup if popup and isinstance(popup, dict) else DEFAULT_SPONSOR_POPUP
+    async def _f():
+        settings = await website_settings_collection.find_one({"_type": "settings"})
+        popup = (settings or {}).get("sponsor_popup")
+        return popup if popup and isinstance(popup, dict) else DEFAULT_SPONSOR_POPUP
+    return await FastCache.cached_or_fetch("public_sponsor_popup", 30, _f)
 
 @router.get("/stage-moments", tags=["public"])
 async def get_public_stage_moments():
-    settings = await website_settings_collection.find_one({"_type": "settings"})
-    stage = (settings or {}).get("stage_moments_section")
-    return stage if stage and isinstance(stage, dict) else DEFAULT_STAGE_MOMENTS_SECTION
+    async def _f():
+        settings = await website_settings_collection.find_one({"_type": "settings"})
+        stage = (settings or {}).get("stage_moments_section")
+        return stage if stage and isinstance(stage, dict) else DEFAULT_STAGE_MOMENTS_SECTION
+    return await FastCache.cached_or_fetch("public_stage_moments", 30, _f)
 
 @router.get("/spotlight-section", tags=["public"])
 async def get_public_spotlight_section():
-    settings = await website_settings_collection.find_one({"_type": "settings"})
-    spotlight = (settings or {}).get("spotlight_section")
-    return spotlight if spotlight and isinstance(spotlight, dict) else DEFAULT_SPOTLIGHT_SECTION
+    async def _f():
+        settings = await website_settings_collection.find_one({"_type": "settings"})
+        spotlight = (settings or {}).get("spotlight_section")
+        return spotlight if spotlight and isinstance(spotlight, dict) else DEFAULT_SPOTLIGHT_SECTION
+    return await FastCache.cached_or_fetch("public_spotlight_section", 30, _f)
 
 @router.get("/partners-section", tags=["public"])
 async def get_public_partners_section():
-    settings = await website_settings_collection.find_one({"_type": "settings"})
-    partners = (settings or {}).get("partners_section")
-    return partners if partners and isinstance(partners, dict) else DEFAULT_PARTNERS_SECTION
+    async def _f():
+        settings = await website_settings_collection.find_one({"_type": "settings"})
+        partners = (settings or {}).get("partners_section")
+        return partners if partners and isinstance(partners, dict) else DEFAULT_PARTNERS_SECTION
+    return await FastCache.cached_or_fetch("public_partners_section", 30, _f)
+
 @router.get("/competitions/upcoming", tags=["public"])
 async def get_upcoming_competitions(skip: int = 0, limit: int = 20, search: Optional[str] = None):
-    q = {"is_published": True, "is_deleted": {"$ne": True}}
-    if search:
-        q["title"] = {"$regex": search, "$options": "i"}
-    docs = await competition_collection.find(q).sort([("display_order", 1), ("start_date", 1), ("created_at", -1)]).skip(skip).limit(limit).to_list(length=limit)
-    for c in docs:
-        c["_id"] = str(c["_id"])
-        if not c.get("card_image_url") and c.get("image_url"):
-            c["card_image_url"] = c.get("image_url")
-        if not c.get("image_url") and c.get("card_image_url"):
-            c["image_url"] = c.get("card_image_url")
-        if not c.get("banner_image_url") and c.get("banner_url"):
-            c["banner_image_url"] = c.get("banner_url")
-    return clean_list(docs)
+    async def _f():
+        q = {"is_published": True, "is_deleted": {"$ne": True}}
+        if search:
+            q["title"] = {"$regex": search, "$options": "i"}
+        docs = await competition_collection.find(q).sort([("display_order", 1), ("start_date", 1), ("created_at", -1)]).skip(skip).limit(limit).to_list(length=limit)
+        for c in docs:
+            c["_id"] = str(c["_id"])
+            if not c.get("card_image_url") and c.get("image_url"):
+                c["card_image_url"] = c.get("image_url")
+            if not c.get("image_url") and c.get("card_image_url"):
+                c["image_url"] = c.get("card_image_url")
+            if not c.get("banner_image_url") and c.get("banner_url"):
+                c["banner_image_url"] = c.get("banner_url")
+        return clean_list(docs)
+    ck = f"public_competitions_{skip}_{limit}_{search or ''}"
+    return await FastCache.cached_or_fetch(ck, 20, _f)
 
 @router.get("/featured-tiles", tags=["public"])
 async def get_public_featured_tiles():
@@ -379,46 +392,58 @@ def calculate_dynamic_status(doc):
 
 @router.get("/courses", tags=["public"])
 async def get_public_courses(skip: int = 0, limit: int = 10):
-    docs = await course_collection.find({
-        "is_published": True, "is_visible": True, "is_deleted": {"$ne": True}, "course_type": "course"
-    }).sort("display_order", 1).skip(skip).limit(limit).to_list(length=limit)
-    return [calculate_dynamic_status(d) for d in clean_list(docs)]
+    async def _f():
+        docs = await course_collection.find({
+            "is_published": True, "is_visible": True, "is_deleted": {"$ne": True}, "course_type": "course"
+        }).sort("display_order", 1).skip(skip).limit(limit).to_list(length=limit)
+        return [calculate_dynamic_status(d) for d in clean_list(docs)]
+    return await FastCache.cached_or_fetch(f"public_courses_{skip}_{limit}", 30, _f)
 
 @router.get("/workshops", tags=["public"])
 async def get_public_workshops(skip: int = 0, limit: int = 10):
-    docs = await course_collection.find({
-        "is_published": True, "is_visible": True, "is_deleted": {"$ne": True}, "course_type": "workshop"
-    }).sort("display_order", 1).skip(skip).limit(limit).to_list(length=limit)
-    return [calculate_dynamic_status(d) for d in clean_list(docs)]
+    async def _f():
+        docs = await course_collection.find({
+            "is_published": True, "is_visible": True, "is_deleted": {"$ne": True}, "course_type": "workshop"
+        }).sort("display_order", 1).skip(skip).limit(limit).to_list(length=limit)
+        return [calculate_dynamic_status(d) for d in clean_list(docs)]
+    return await FastCache.cached_or_fetch(f"public_workshops_{skip}_{limit}", 30, _f)
 
 
 @router.get("/contest-promotions", tags=["public"])
 async def get_public_contest_promotions():
-    docs = await contest_promotion_collection.find({"is_published": True, "is_visible": True}).sort("display_order", 1).to_list(length=10)
-    return clean_list(docs)
+    async def _f():
+        docs = await contest_promotion_collection.find({"is_published": True, "is_visible": True}).sort("display_order", 1).to_list(length=10)
+        return clean_list(docs)
+    return await FastCache.cached_or_fetch("public_contest_promotions", 30, _f)
 
 @router.get("/app-promotion", tags=["public"])
 async def get_public_app_promotion():
-    doc = await app_promotion_collection.find_one({"_type": "app_promo", "is_enabled": True, "is_published": True}, {"_id": 0, "_type": 0})
-    return doc if doc else {}
+    async def _f():
+        doc = await app_promotion_collection.find_one({"_type": "app_promo", "is_enabled": True, "is_published": True}, {"_id": 0, "_type": 0})
+        return doc if doc else {}
+    return await FastCache.cached_or_fetch("public_app_promotion", 30, _f)
 
 @router.get("/contact-info", tags=["public"])
 async def get_public_contact():
-    doc = await website_settings_collection.find_one({"_type": "settings"})
-    if not doc:
-        return {}
-    return {
-        "contact_email": doc.get("contact_email"),
-        "contact_phone": doc.get("contact_phone"),
-        "office_address": doc.get("office_address"),
-        "support_url": doc.get("support_url"),
-        "social_media": doc.get("social_media"),
-    }
+    async def _f():
+        doc = await website_settings_collection.find_one({"_type": "settings"})
+        if not doc:
+            return {}
+        return {
+            "contact_email": doc.get("contact_email"),
+            "contact_phone": doc.get("contact_phone"),
+            "office_address": doc.get("office_address"),
+            "support_url": doc.get("support_url"),
+            "social_media": doc.get("social_media"),
+        }
+    return await FastCache.cached_or_fetch("public_contact", 30, _f)
 
 @router.get("/important-links", tags=["public"])
 async def get_public_links():
-    docs = await important_link_collection.find({"is_enabled": True}).sort("display_order", 1).to_list(length=50)
-    return clean_list(docs)
+    async def _f():
+        docs = await important_link_collection.find({"is_enabled": True}).sort("display_order", 1).to_list(length=50)
+        return clean_list(docs)
+    return await FastCache.cached_or_fetch("public_important_links", 30, _f)
 
 
 @router.get("/share/event/{event_id}", response_model=ShareLinkResponse, tags=["share", "public"])

@@ -8,6 +8,7 @@ from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 from app.core.config import settings
+from app.core.http_cache import PublicCacheControlMiddleware, SafeGZipMiddleware
 from app.api.api import api_router
 import asyncio
 import logging
@@ -66,6 +67,11 @@ async def global_all_exception_handler(request: Request, exc: Exception):
     response.headers["Access-Control-Allow-Headers"] = "*"
     return response
 
+# Public HTTP Cache-Control + ETag (304) and GZip egress compression
+# Order matters: inner -> outer (CORSMiddleware outermost so 304 & errors get CORS headers)
+app.add_middleware(PublicCacheControlMiddleware)
+app.add_middleware(SafeGZipMiddleware, minimum_size=500)
+
 # CORS Policy (Allowed for ALL Origins)
 app.add_middleware(
     CORSMiddleware,
@@ -73,6 +79,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["ETag"],
 )
 
 app.include_router(api_router, prefix="/api")

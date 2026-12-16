@@ -40,7 +40,11 @@ from app.schemas.attendance import (
     CompetitionAttendanceDashboardResponse,
 )
 from app.core.websocket import ws_manager
-from app.services.cloudinary_srv import upload_image, upload_audio
+from app.services.cloudinary_srv import (
+    upload_image,
+    upload_audio,
+    delete_cloudinary_asset_by_url,
+)
 from app.services.audio_validator import AudioValidator
 from app.services.competition_lifecycle import dedupe_id_variants
 
@@ -2416,6 +2420,227 @@ async def admin_upload_participant_music(
         "files": merged_files,
         "audio_url": primary_audio_url,
         "submission_url": primary_sub_url,
+    }
+
+
+def _strip_audio_from_doc(
+    doc: Dict[str, Any],
+    known_audio_urls: set[str],
+) -> tuple[Dict[str, Any], Dict[str, str], set[str]]:
+    """Extract and clear only audio/music fields from a submission or registration document."""
+    found: set[str] = set()
+    set_ops: Dict[str, Any] = {}
+    unset_ops: Dict[str, str] = {}
+
+    raw_audio = doc.get("audio_url")
+    prev_audio = raw_audio.strip() if isinstance(raw_audio, str) and raw_audio.strip() else None
+    if raw_audio is not None:
+        if prev_audio and prev_audio.startswith("http"):
+            found.add(prev_audio)
+        unset_ops["audio_url"] = ""
+
+    kept_files: Dict[str, Any] = {}
+    removed_file_urls: set[str] = set()
+    files = doc.get("files")
+    if isinstance(files, dict):
+        files_changed = False
+        for k, v in files.items():
+            v_str = v.strip() if isinstance(v, str) else ""
+            is_known = bool(v_str and v_str in known_audio_urls)
+            if is_known or _is_audio_submission_entry(str(k), v, prev_audio):
+                files_changed = True
+                if v_str.startswith("http"):
+                    found.add(v_str)
+                    removed_file_urls.add(v_str)
+            else:
+                kept_files[k] = v
+        if files_changed:
+            set_ops["files"] = kept_files
+
+    fallback_url = next(
+        (v.strip() for v in kept_files.values() if isinstance(v, str) and v.strip()),
+        None,
+    )
+    removed_match_urls = found | removed_file_urls | known_audio_urls
+    for field in ("submission_url", "media_url", "file_url"):
+        val = doc.get(field)
+        if not val:
+            continue
+        val_str = val.strip() if isinstance(val, str) else ""
+        if (val_str and val_str in removed_match_urls) or _is_audio_submission_entry(field, val, prev_audio):
+            if val_str.startswith("http"):
+                found.add(val_str)
+            if fallback_url and field in ("submission_url", "media_url"):
+                set_ops[field] = fallback_url
+            else:
+                unset_ops[field] = ""
+
+    return set_ops, unset_ops, found
+
+
+def _strip_audio_from_stage_entry(
+    entry: Dict[str, Any],
+    known_audio_urls: set[str],
+    collected_urls: set[str],
+) -> bool:
+    """Clear cached music/audio fields from a live_stage performer or lineup item."""
+    changed = False
+    raw_audio = entry.get("audio_url")
+    prev_audio = raw_audio.strip() if isinstance(raw_audio, str) and raw_audio.strip() else None
+    if raw_audio is not None:
+        if prev_audio and prev_audio.startswith("http"):
+            collected_urls.add(prev_audio)
+        entry.pop("audio_url", None)
+        changed = True
+
+    video_link = entry.get("video_link")
+    fallback_video = video_link.strip() if isinstance(video_link, str) and video_link.strip() else None
+    for field in ("submission_url", "media_url"):
+        val = entry.get(field)
+        if not val:
+            continue
+        val_str = val.strip() if isinstance(val, str) else ""
+        if (val_str and (val_str in known_audio_urls or val_str == prev_audio)) or _is_audio_submission_entry(
+            field, val, prev_audio
+        ):
+            if val_str.startswith("http"):
+                collected_urls.add(val_str)
+            if fallback_video:
+                entry[field] = fallback_video
+            else:
+                entry.pop(field, None)
+            changed = True
+
+    if entry.get("media_type") == "audio":
+        if fallback_video:
+            entry["media_type"] = "video"
+        else:
+            entry.pop("media_type", None)
+        changed = True
+
+    return changed
+
+
+@router.delete("/{comp_id}/delete-all-music")
+@router.post("/{comp_id}/delete-all-music")
+async def admin_delete_all_competition_music(
+    comp_id: str,
+    admin: dict = Depends(get_current_admin),
+):
+    """
+    Delete all uploaded music/audio tracks for every participant in a competition
+    (database audio references and Cloudinary audio assets) while keeping all users,
+    registrations, attendance, payments, scores, votes, and non-audio submissions intact.
+    """
+    comp, comp_id_str, comp_match = await _resolve_competition_or_404(comp_id)
+    now = datetime.now(timezone.utc)
+    audio_urls: set[str] = set()
+    cleared_submissions = 0
+    cleared_registrations = 0
+
+    subs = await competition_submission_collection.find(
+        {"competition_id": {"$in": comp_match}},
+        {"_id": 1, "audio_url": 1, "files": 1, "submission_url": 1, "media_url": 1, "file_url": 1},
+    ).to_list(length=5000)
+
+    for sub in subs:
+        set_ops, unset_ops, found = _strip_audio_from_doc(sub, audio_urls)
+        audio_urls.update(found)
+        if set_ops or unset_ops:
+            set_ops["updated_at"] = now
+            update_doc: Dict[str, Any] = {"$set": set_ops}
+            if unset_ops:
+                update_doc["$unset"] = unset_ops
+            await competition_submission_collection.update_one({"_id": sub["_id"]}, update_doc)
+            cleared_submissions += 1
+
+    reg_proj = {"_id": 1, "audio_url": 1, "files": 1, "submission_url": 1, "media_url": 1, "file_url": 1}
+    for reg_coll, reg_filter in (
+        (competition_registration_collection, {"competition_id": {"$in": comp_match}}),
+        (
+            registration_collection,
+            {"$or": [{"activity_id": {"$in": comp_match}}, {"competition_id": {"$in": comp_match}}]},
+        ),
+    ):
+        regs = await reg_coll.find(reg_filter, reg_proj).to_list(length=5000)
+        for reg in regs:
+            set_ops, unset_ops, found = _strip_audio_from_doc(reg, audio_urls)
+            audio_urls.update(found)
+            if set_ops or unset_ops:
+                set_ops["updated_at"] = now
+                update_doc = {"$set": set_ops}
+                if unset_ops:
+                    update_doc["$unset"] = unset_ops
+                await reg_coll.update_one({"_id": reg["_id"]}, update_doc)
+                cleared_registrations += 1
+
+    stage_changed = False
+    live_stage = comp.get("live_stage")
+    if isinstance(live_stage, dict):
+        curr_perf = live_stage.get("current_performer")
+        if isinstance(curr_perf, dict):
+            if _strip_audio_from_stage_entry(curr_perf, audio_urls, audio_urls):
+                stage_changed = True
+        lineup = live_stage.get("lineup")
+        if isinstance(lineup, list):
+            for item in lineup:
+                if isinstance(item, dict) and _strip_audio_from_stage_entry(item, audio_urls, audio_urls):
+                    stage_changed = True
+        if stage_changed:
+            await competition_collection.update_one(
+                {"_id": comp["_id"]},
+                {"$set": {"live_stage": live_stage, "updated_at": now}},
+            )
+
+    valid_urls = sorted(u for u in audio_urls if isinstance(u, str) and u.strip().startswith("http"))
+    deleted_audio_files = 0
+    if valid_urls:
+        results = await asyncio.gather(
+            *(asyncio.to_thread(delete_cloudinary_asset_by_url, url) for url in valid_urls),
+            return_exceptions=True,
+        )
+        deleted_audio_files = sum(1 for r in results if not isinstance(r, Exception) and bool(r))
+
+    _invalidate_comp_public_caches(comp_id_str)
+    await log_admin_action(
+        admin.get("email") or "admin",
+        "delete_all_competition_music",
+        "competition",
+        comp_id_str,
+        metadata={
+            "cleared_submissions": cleared_submissions,
+            "cleared_registrations": cleared_registrations,
+            "stage_cleared": stage_changed,
+            "audio_urls_found": len(valid_urls),
+            "deleted_audio_files": deleted_audio_files,
+        },
+    )
+    await ws_manager.broadcast_to_competition(
+        comp_id_str,
+        {
+            "event": "stage_updated",
+            "competition_id": comp_id_str,
+            "action": "all_music_deleted",
+        },
+    )
+
+    if cleared_submissions == 0 and cleared_registrations == 0 and not stage_changed and len(valid_urls) == 0:
+        msg = "No uploaded music tracks were found for this competition."
+    else:
+        msg = (
+            f"Deleted music from {cleared_submissions} submission(s) and "
+            f"{deleted_audio_files} audio file(s). All participant registrations and scores remain intact."
+        )
+
+    return {
+        "success": True,
+        "competition_id": comp_id_str,
+        "cleared_submissions": cleared_submissions,
+        "cleared_registrations": cleared_registrations,
+        "stage_cleared": stage_changed,
+        "audio_urls_found": len(valid_urls),
+        "deleted_audio_files": deleted_audio_files,
+        "message": msg,
     }
 
 

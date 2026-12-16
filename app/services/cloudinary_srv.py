@@ -1,7 +1,9 @@
 import os
 import io
+import re
 import logging
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
+from urllib.parse import urlparse
 import cloudinary
 import cloudinary.uploader
 import cloudinary.utils
@@ -235,4 +237,72 @@ def upload_audio(
 
     # Strategy 3: Ultimate fallback to raw storage
     return upload_image(stream, folder=folder, resource_type="raw", filename=filename)
+
+
+def extract_cloudinary_asset(url: Optional[str]) -> Optional[Tuple[str, str]]:
+    """
+    Extract (resource_type, public_id) from a Cloudinary delivery URL so stored media can be deleted.
+    Returns None for non-Cloudinary URLs or unparseable paths.
+    """
+    if not url or not isinstance(url, str):
+        return None
+    raw = url.strip()
+    if "res.cloudinary.com/" not in raw:
+        return None
+    try:
+        parsed = urlparse(raw)
+        parts = [p for p in parsed.path.split("/") if p]
+        # Expected: /<cloud_name>/<resource_type>/<delivery_type>/[transforms...]/[v1234/]<public_id>[.ext]
+        if len(parts) < 4:
+            return None
+        resource_type = parts[1] if parts[1] in ("image", "video", "raw") else "video"
+        if "upload" not in parts[2:4]:
+            return None
+        upload_idx = parts.index("upload")
+        tail = parts[upload_idx + 1 :]
+        if not tail:
+            return None
+
+        # Drop optional transformation segment(s) before version segment or public_id
+        version_idx = next((i for i, seg in enumerate(tail) if re.fullmatch(r"v\d+", seg)), None)
+        if version_idx is not None:
+            asset_parts = tail[version_idx + 1 :]
+        else:
+            # Skip known transformation prefixes like ac_mp3, f_mp3,q_auto
+            asset_parts = list(tail)
+            while len(asset_parts) > 1 and ("," in asset_parts[0] or re.match(r"^(ac|f|q|w|h|c|vc|af|br)_", asset_parts[0])):
+                asset_parts.pop(0)
+
+        if not asset_parts:
+            return None
+        public_id = "/".join(asset_parts)
+        if resource_type != "raw":
+            public_id = os.path.splitext(public_id)[0]
+        return (resource_type, public_id) if public_id else None
+    except Exception:
+        return None
+
+
+def delete_cloudinary_asset_by_url(url: Optional[str]) -> bool:
+    """
+    Best-effort deletion of a Cloudinary asset from its secure_url.
+    Returns True if Cloudinary confirmed deletion ('ok'), False otherwise.
+    """
+    if not settings.CLOUDINARY_CLOUD_NAME or not settings.CLOUDINARY_API_KEY:
+        return False
+    extracted = extract_cloudinary_asset(url)
+    if not extracted:
+        return False
+    resource_type, public_id = extracted
+    try:
+        res = cloudinary.uploader.destroy(public_id, resource_type=resource_type, invalidate=True)
+        if isinstance(res, dict) and res.get("result") == "ok":
+            return True
+        # Retry as raw/video in case the fallback raw strategy stored it under raw
+        alt_type = "raw" if resource_type == "video" else "video"
+        res_alt = cloudinary.uploader.destroy(public_id, resource_type=alt_type, invalidate=True)
+        return isinstance(res_alt, dict) and res_alt.get("result") == "ok"
+    except Exception as exc:
+        logger.warning(f"Failed deleting Cloudinary asset {public_id} ({resource_type}): {exc}")
+        return False
 

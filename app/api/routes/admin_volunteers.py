@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 from bson import ObjectId
 from pydantic import BaseModel, EmailStr
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.core.admin_auth import get_current_admin
 from app.core.database import user_collection, event_collection, competition_collection, issued_ticket_collection, booking_collection, admin_collection
@@ -53,29 +53,54 @@ class AssignEventVolunteersReq(BaseModel):
 # ── GLOBAL VOLUNTEER DIRECTORY ──────────────────────────────────────
 
 @router.get("/")
-async def list_volunteers(admin: dict = Depends(get_current_admin)):
-    """List all registered volunteers in the system with check-in and cash collection metrics."""
-    volunteers = await user_collection.find({"role": "VOLUNTEER"}).to_list(length=1000)
+async def list_volunteers(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=500),
+    admin: dict = Depends(get_current_admin),
+):
+    """List registered volunteers with paginated batch check-in and cash metrics."""
+    volunteers = await user_collection.find({"role": "VOLUNTEER"}).skip(skip).limit(limit).to_list(length=limit)
+    v_emails = [v.get("email") for v in volunteers if v.get("email")]
+    tickets_by_email: Dict[str, List[Dict[str, Any]]] = {}
+    if v_emails:
+        all_checkins = await issued_ticket_collection.find(
+            {"$or": [{"checked_in_by": {"$in": v_emails}}, {"scanned_by": {"$in": v_emails}}]},
+            {
+                "checked_in_by": 1,
+                "scanned_by": 1,
+                "cash_status": 1,
+                "cash_collected_by": 1,
+                "cash_amount_collected": 1,
+                "cash_amount": 1,
+                "price": 1,
+                "total_amount": 1,
+                "checked_in_at": 1,
+            },
+        ).to_list(length=20000)
+        for t in all_checkins:
+            seen_for_ticket = set()
+            for k in (t.get("checked_in_by"), t.get("scanned_by")):
+                if k and k in v_emails and k not in seen_for_ticket:
+                    seen_for_ticket.add(k)
+                    tickets_by_email.setdefault(k, []).append(t)
+
     for v in volunteers:
         v["_id"] = str(v["_id"])
         # Do not leak hashed passwords to client
         v.pop("password_hash", None)
         email = v.get("email")
         if email:
-            checkins = await issued_ticket_collection.find({
-                "$or": [
-                    {"checked_in_by": email},
-                    {"scanned_by": email}
-                ]
-            }).to_list(length=10000)
-            
+            checkins = tickets_by_email.get(email, [])
             total_checkins = len(checkins)
             cash_collected_tickets = [
-                t for t in checkins 
+                t for t in checkins
                 if t.get("cash_status") == "COLLECTED" and (t.get("cash_collected_by") == email or t.get("checked_in_by") == email)
             ]
-            total_cash_amount = sum(float(t.get("cash_amount_collected") or t.get("cash_amount") or t.get("price") or t.get("total_amount") or 0.0) for t in cash_collected_tickets)
-            
+            total_cash_amount = sum(
+                float(t.get("cash_amount_collected") or t.get("cash_amount") or t.get("price") or t.get("total_amount") or 0.0)
+                for t in cash_collected_tickets
+            )
+
             v["total_checkins"] = total_checkins
             v["cash_collected_count"] = len(cash_collected_tickets)
             v["online_checkins_count"] = max(0, total_checkins - len(cash_collected_tickets))

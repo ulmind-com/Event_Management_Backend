@@ -27,7 +27,12 @@ async def get_public_competition_live_stage(comp_id: str):
 
 @router.get("/competitions/{comp_id}/final-participants")
 @router.get("/competitions/{comp_id}/attendance-list")
-async def get_public_final_present_participants(comp_id: str, category: Optional[str] = Query(None)):
+async def get_public_final_present_participants(
+    comp_id: str,
+    category: Optional[str] = Query(None),
+    skip: int = Query(0, ge=0),
+    limit: Optional[int] = Query(None, ge=1, le=500),
+):
     """
     Public & User API: Returns the official final lineup of PRESENT participants for an offline competition.
     Shows the confirmed contestants who are attending the venue and performing on stage.
@@ -172,7 +177,20 @@ async def get_public_final_present_participants(comp_id: str, category: Optional
             "final_present_list": final_list
         }
 
-    return await FastCache.cached_or_fetch(f"pub_final_parts_{comp_id}_{category or ''}", 6, _fetch)
+    res = await FastCache.cached_or_fetch(f"pub_final_parts_{comp_id}_{category or ''}", 6, _fetch)
+    if limit is None and skip == 0:
+        return res
+    out = dict(res)
+    full_list = list(res.get("final_participants") or [])
+    total = len(full_list)
+    sliced = full_list[skip : skip + limit] if limit is not None else full_list[skip:]
+    out["final_participants"] = sliced
+    out["final_present_list"] = sliced
+    out["total"] = total
+    out["skip"] = skip
+    out["limit"] = limit
+    out["has_more"] = (skip + len(sliced)) < total
+    return out
 
 
 @router.get("/competitions/{comp_id}/results")
@@ -236,7 +254,12 @@ async def public_results(comp_id: str, category: Optional[str] = Query(None)):
     return snapshot
 
 @router.get("/competitions/{comp_id}/contestants/{submission_id}/feedbacks")
-async def public_feedbacks(comp_id: str, submission_id: str):
+async def public_feedbacks(
+    comp_id: str,
+    submission_id: str,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+):
     """Public API: Returns judge feedbacks for a contestant ONLY after results are published."""
     comp = await competition_collection.find_one({"_id": ObjectId(comp_id)})
     if not comp:
@@ -246,7 +269,7 @@ async def public_feedbacks(comp_id: str, submission_id: str):
     
     feedbacks = await judge_feedback_collection.find({
         "competition_id": comp_id, "submission_id": submission_id
-    }).to_list(length=100)
+    }).skip(skip).limit(limit).to_list(length=limit)
     for f in feedbacks:
         f["_id"] = str(f["_id"])
     return feedbacks

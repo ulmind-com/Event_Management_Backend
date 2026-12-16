@@ -120,3 +120,70 @@ async def test_calc_provisional_leaderboard_uses_batch_queries_not_n_plus_one():
     assert res["leaderboard"][0]["judge_score"] == 90.0
     assert res["leaderboard"][1]["name"] == "Bob Pro"
     assert res["leaderboard"][1]["audience_votes"] == 4
+
+
+def test_verify_mock_payment_blocked_in_live_production():
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.api.deps import get_current_user
+    from app.core.config import settings
+
+    app.dependency_overrides[get_current_user] = lambda: {"email": "u@test.com", "role": "USER"}
+    orig_env = settings.SENTRY_ENVIRONMENT
+    orig_key = settings.RAZORPAY_KEY_ID
+    try:
+        settings.SENTRY_ENVIRONMENT = "production"
+        settings.RAZORPAY_KEY_ID = "rzp_live_dummy"
+        client = TestClient(app)
+        res = client.post(
+            f"/api/payments/verify-mock/{ObjectId()}",
+            json={"status": "success", "transaction_id": "tx_1"},
+        )
+        assert res.status_code == 403
+    finally:
+        settings.SENTRY_ENVIRONMENT = orig_env
+        settings.RAZORPAY_KEY_ID = orig_key
+        app.dependency_overrides.clear()
+
+
+def test_all_paginated_routes_expose_skip_and_limit_params():
+    from app.main import app
+
+    schema = app.openapi()
+    paths = schema.get("paths", {})
+    expected_paginated = [
+        "/api/v1/banners",
+        "/api/v1/testimonials",
+        "/api/v1/contest-promotions",
+        "/api/v1/important-links",
+        "/api/v1/competitions/{comp_id}/leaderboard",
+        "/api/v1/competitions/{comp_id}/rounds/{round_number}/leaderboard",
+        "/api/v1/competitions/{comp_id}/rounds/{round_number}/contestants",
+        "/api/v1/competitions/{comp_id}/final-participants",
+        "/api/v1/competitions/{comp_id}/contestants/{submission_id}/feedbacks",
+        "/api/activities/events/by-category",
+        "/api/activities/competitions/by-category",
+        "/api/v1/competitions/by-category",
+        "/api/bookings/my",
+        "/api/bookings/my-tickets",
+        "/api/rewards/certificates",
+        "/api/rewards/coins",
+        "/api/rewards/lots",
+        "/api/admin/users/",
+        "/api/admin/users/recycle-bin",
+        "/api/admin/advanced-competitions/",
+        "/api/admin/live-events",
+        "/api/admin/banners",
+        "/api/admin/testimonials",
+        "/api/admin/tickets",
+        "/api/admin/courses/",
+        "/api/admin/workshops/",
+        "/api/admin/competitions/{comp_id}/certificates",
+        "/api/admin/volunteers/",
+    ]
+    for p in expected_paginated:
+        assert p in paths, f"Missing route {p}"
+        get_op = paths[p].get("get")
+        assert get_op is not None, f"Missing GET on {p}"
+        param_names = {pr["name"] for pr in get_op.get("parameters", [])}
+        assert "skip" in param_names and "limit" in param_names, f"{p} missing skip/limit: {param_names}"

@@ -57,29 +57,36 @@ async def get_events(
     return await FastCache.cached_or_fetch(ck, 20, _f)
 
 @router.get("/events/by-category")
-async def get_events_by_category():
-    """Public API: returns all published events grouped by category."""
-    events = await event_collection.find({"is_published": True, "is_deleted": {"$ne": True}}).sort([("display_order", 1), ("updated_at", -1), ("created_at", -1)]).to_list(length=200)
-    by_category = {}
-    for ev in events:
-        ShareService.enrich_event(ev)
-        cats = [cat.get("name") for cat in ev.get("categories", []) if isinstance(cat, dict) and cat.get("name")]
-        if not cats and ev.get("category"):
-            cats = [ev["category"]]
-        if not cats:
-            cats = ["General"]
+async def get_events_by_category(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+):
+    """Public API: returns published events grouped by category with pagination and caching."""
+    async def _f():
+        events = await event_collection.find({"is_published": True, "is_deleted": {"$ne": True}}).sort([("display_order", 1), ("updated_at", -1), ("created_at", -1)]).skip(skip).limit(limit).to_list(length=limit)
+        by_category = {}
+        for ev in events:
+            ShareService.enrich_event(ev)
+            cats = [cat.get("name") for cat in ev.get("categories", []) if isinstance(cat, dict) and cat.get("name")]
+            if not cats and ev.get("category"):
+                cats = [ev["category"]]
+            if not cats:
+                cats = ["General"]
 
-        cleaned = clean_ids([ev])[0]
-        for cat_name in cats:
-            if cat_name not in by_category:
-                by_category[cat_name] = []
-            by_category[cat_name].append(cleaned)
+            cleaned = clean_ids([ev])[0]
+            for cat_name in cats:
+                if cat_name not in by_category:
+                    by_category[cat_name] = []
+                by_category[cat_name].append(cleaned)
 
-    return {
-        "categories": list(by_category.keys()),
-        "by_category": by_category,
-        "grouped": [{"category": k, "count": len(v), "events": v} for k, v in by_category.items()]
-    }
+        return {
+            "categories": list(by_category.keys()),
+            "by_category": by_category,
+            "grouped": [{"category": k, "count": len(v), "events": v} for k, v in by_category.items()],
+            "skip": skip,
+            "limit": limit,
+        }
+    return await FastCache.cached_or_fetch(f"act_events_bycat_{skip}_{limit}", 20, _f)
 
 @router.get("/events/{event_id}/share", response_model=ShareLinkResponse)
 async def get_event_share_links(event_id: str):
@@ -532,36 +539,43 @@ async def get_ticket_by_id(ticket_id: str):
     return TicketService.normalize_ticket_data(ticket)
 
 @router.get("/competitions/by-category")
-async def get_competitions_by_category():
-    """Public API: returns all published competitions grouped by category for the competition section."""
-    comps = await competition_collection.find({"is_published": True}).sort("created_at", -1).to_list(length=200)
-    by_category = {}
-    for comp in comps:
-        reg_eval = evaluate_competition_registration_status(comp)
-        comp["registration_status"] = reg_eval["registration_status"]
-        comp["is_registration_open"] = reg_eval["is_registration_open"]
-        comp["can_register"] = reg_eval["can_register"]
-        comp["registration_reason"] = reg_eval["reason"]
-        enrich_competition_submission_config(comp)
-        ShareService.enrich_competition(comp)
+async def get_competitions_by_category(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+):
+    """Public API: returns published competitions grouped by category with pagination and caching."""
+    async def _f():
+        comps = await competition_collection.find({"is_published": True}).sort("created_at", -1).skip(skip).limit(limit).to_list(length=limit)
+        by_category = {}
+        for comp in comps:
+            reg_eval = evaluate_competition_registration_status(comp)
+            comp["registration_status"] = reg_eval["registration_status"]
+            comp["is_registration_open"] = reg_eval["is_registration_open"]
+            comp["can_register"] = reg_eval["can_register"]
+            comp["registration_reason"] = reg_eval["reason"]
+            enrich_competition_submission_config(comp)
+            ShareService.enrich_competition(comp)
 
-        cats = [cat.get("name") for cat in comp.get("categories", []) if isinstance(cat, dict) and cat.get("name")]
-        if not cats and comp.get("category"):
-            cats = [comp["category"]]
-        if not cats:
-            cats = ["General"]
+            cats = [cat.get("name") for cat in comp.get("categories", []) if isinstance(cat, dict) and cat.get("name")]
+            if not cats and comp.get("category"):
+                cats = [comp["category"]]
+            if not cats:
+                cats = ["General"]
 
-        cleaned = clean_ids([comp])[0]
-        for cat_name in cats:
-            if cat_name not in by_category:
-                by_category[cat_name] = []
-            by_category[cat_name].append(cleaned)
+            cleaned = clean_ids([comp])[0]
+            for cat_name in cats:
+                if cat_name not in by_category:
+                    by_category[cat_name] = []
+                by_category[cat_name].append(cleaned)
 
-    return {
-        "categories": list(by_category.keys()),
-        "by_category": by_category,
-        "grouped": [{"category": k, "count": len(v), "competitions": v} for k, v in by_category.items()]
-    }
+        return {
+            "categories": list(by_category.keys()),
+            "by_category": by_category,
+            "grouped": [{"category": k, "count": len(v), "competitions": v} for k, v in by_category.items()],
+            "skip": skip,
+            "limit": limit,
+        }
+    return await FastCache.cached_or_fetch(f"act_comps_bycat_{skip}_{limit}", 20, _f)
 
 @router.get("/competitions/{comp_id}/share", response_model=ShareLinkResponse)
 async def get_competition_share_links(comp_id: str):

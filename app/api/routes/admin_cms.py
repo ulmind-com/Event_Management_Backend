@@ -1369,8 +1369,12 @@ async def reorder_event(event_id: str, data: ReorderReq, admin=Depends(get_curre
 # LIVE EVENTS
 # ════════════════════════════════════════
 @router.get("/live-events", tags=["admin-live-events"])
-async def list_live_events(admin=Depends(get_current_admin)):
-    docs = await live_event_collection.find().sort("display_order", 1).to_list(length=50)
+async def list_live_events(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    admin=Depends(get_current_admin),
+):
+    docs = await live_event_collection.find().sort("display_order", 1).skip(skip).limit(limit).to_list(length=limit)
     return clean_list(docs)
 
 @router.post("/live-events", tags=["admin-live-events"])
@@ -1429,8 +1433,12 @@ async def upload_banner_image(
     return {"url": url, "ratio": ratio, "filename": file.filename}
 
 @router.get("/banners", tags=["admin-banners"])
-async def list_banners(admin=Depends(get_current_admin)):
-    docs = await banner_collection.find({"is_deleted": {"$ne": True}}).sort("display_order", 1).to_list(length=100)
+async def list_banners(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    admin=Depends(get_current_admin),
+):
+    docs = await banner_collection.find({"is_deleted": {"$ne": True}}).sort("display_order", 1).skip(skip).limit(limit).to_list(length=limit)
     for d in docs:
         if not d.get("image_url_desktop"):
             d["image_url_desktop"] = d.get("image_url")
@@ -1496,8 +1504,12 @@ async def toggle_banner_publish(banner_id: str, data: PublishToggle, admin=Depen
 # TESTIMONIALS
 # ════════════════════════════════════════
 @router.get("/testimonials", tags=["admin-testimonials"])
-async def list_testimonials(admin=Depends(get_current_admin)):
-    docs = await testimonial_collection.find().sort("display_order", 1).to_list(length=100)
+async def list_testimonials(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    admin=Depends(get_current_admin),
+):
+    docs = await testimonial_collection.find().sort("display_order", 1).skip(skip).limit(limit).to_list(length=limit)
     return clean_list(docs)
 
 @router.post("/testimonials", tags=["admin-testimonials"])
@@ -1544,11 +1556,16 @@ async def toggle_testimonial_publish(tid: str, data: PublishToggle, admin=Depend
 # TICKETS
 # ════════════════════════════════════════
 @router.get("/tickets", tags=["admin-tickets"])
-async def list_tickets(event_id: Optional[str] = None, admin=Depends(get_current_admin)):
+async def list_tickets(
+    event_id: Optional[str] = None,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    admin=Depends(get_current_admin),
+):
     q = {}
     if event_id:
         q["event_id"] = event_id
-    docs = await ticket_collection.find(q).sort("display_order", 1).to_list(length=100)
+    docs = await ticket_collection.find(q).sort("display_order", 1).skip(skip).limit(limit).to_list(length=limit)
 
     # If an event is selected and has no tiers yet, auto-provision default tier
     if event_id and not docs:

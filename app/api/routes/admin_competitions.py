@@ -466,9 +466,13 @@ async def upload_competition_image(
 
 
 @router.get("/")
-async def list_competitions(admin: dict = Depends(get_current_admin)):
-    """List all competitions for Admin."""
-    comps = await competition_collection.find().sort("created_at", -1).to_list(length=100)
+async def list_competitions(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    admin: dict = Depends(get_current_admin),
+):
+    """List competitions for Admin with pagination."""
+    comps = await competition_collection.find().sort("created_at", -1).skip(skip).limit(limit).to_list(length=limit)
     for c in comps:
         c["_id"] = str(c["_id"])
         enrich_competition_submission_config(c)

@@ -15,19 +15,27 @@ router = APIRouter()
 # --- Existing Endpoints (Preserved for 100% Backward Compatibility) ---
 
 @router.get("/certificates")
-async def get_my_certificates(current_user: dict = Depends(get_current_user)):
-    certs = await certificate_collection.find({"email": current_user["email"]}).to_list(length=100)
+async def get_my_certificates(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    current_user: dict = Depends(get_current_user),
+):
+    certs = await certificate_collection.find({"email": current_user["email"]}).skip(skip).limit(limit).to_list(length=limit)
     for c in certs:
         c["_id"] = str(c["_id"])
     return certs
 
 @router.get("/coins")
-async def get_my_coins(current_user: dict = Depends(get_current_user)):
+async def get_my_coins(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    current_user: dict = Depends(get_current_user),
+):
     """Coins query integrated with wallet service and immutable coin ledger."""
     email = current_user["email"]
     wallet = await WalletService.get_or_create_wallet(email)
-    ledger_items = await coin_ledger_collection.find({"email": email}).sort("created_at", -1).to_list(length=100)
-    rewards = await reward_collection.find({"email": email}).to_list(length=100)
+    ledger_items = await coin_ledger_collection.find({"email": email}).sort("created_at", -1).skip(skip).limit(limit).to_list(length=limit)
+    rewards = await reward_collection.find({"email": email}).skip(skip).limit(limit).to_list(length=limit)
 
     combined_history = []
     seen_ids = set()
@@ -152,7 +160,9 @@ async def get_my_transactions(
 
 @router.get("/lots")
 async def get_my_reward_lots(
-    current_user: dict = Depends(get_current_user)
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    current_user: dict = Depends(get_current_user),
 ):
     """Returns individual unexpired reward lots with credited and expiry dates."""
     user_email = current_user["email"]
@@ -160,7 +170,7 @@ async def get_my_reward_lots(
         "email": user_email,
         "is_expired": False,
         "remaining_coins": {"$gt": 0}
-    }).sort("expires_at", 1).to_list(length=100)
+    }).sort("expires_at", 1).skip(skip).limit(limit).to_list(length=limit)
     for l in lots:
         l["_id"] = str(l["_id"])
     return lots

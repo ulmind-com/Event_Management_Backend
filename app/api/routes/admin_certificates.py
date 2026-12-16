@@ -61,16 +61,19 @@ async def generate_certificates(
 async def list_competition_certificates(
     comp_id: str,
     cert_type: Optional[str] = None,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=1000),
     admin: dict = Depends(get_current_admin)
 ):
-    """Lists all certificates issued for a specific competition."""
+    """Lists certificates issued for a specific competition with pagination."""
     query = {'activity_id': comp_id}
     if cert_type:
         query['certificate_type'] = cert_type
-    certs = await certificate_collection.find(query).to_list(length=1000)
+    total = await certificate_collection.count_documents(query)
+    certs = await certificate_collection.find(query).skip(skip).limit(limit).to_list(length=limit)
     for c in certs:
         c['id'] = str(c.pop('_id'))
-    return {'certificates': certs, 'total': len(certs)}
+    return {'certificates': certs, 'total': total, 'skip': skip, 'limit': limit}
 
 @router.get('/certificates')
 async def list_all_certificates(

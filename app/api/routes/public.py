@@ -346,9 +346,12 @@ async def get_live_events():
     return await FastCache.cached_or_fetch("public_live_events", 15, _f)
 
 @router.get("/banners", tags=["public"])
-async def get_public_banners():
+async def get_public_banners(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(30, ge=1, le=200),
+):
     async def _f():
-        docs = await banner_collection.find({"is_published": True, "is_visible": True, "is_deleted": {"$ne": True}}).sort("display_order", 1).to_list(length=30)
+        docs = await banner_collection.find({"is_published": True, "is_visible": True, "is_deleted": {"$ne": True}}).sort("display_order", 1).skip(skip).limit(limit).to_list(length=limit)
         for b in docs:
             if not b.get("image_url_desktop"):
                 b["image_url_desktop"] = b.get("image_url")
@@ -357,14 +360,17 @@ async def get_public_banners():
             if not b.get("image_url_mobile") and b.get("mobile_image_url"):
                 b["image_url_mobile"] = b.get("mobile_image_url")
         return clean_list(docs)
-    return await FastCache.cached_or_fetch("public_banners", 25, _f)
+    return await FastCache.cached_or_fetch(f"public_banners_{skip}_{limit}", 25, _f)
 
 @router.get("/testimonials", tags=["public"])
-async def get_public_testimonials():
+async def get_public_testimonials(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=200),
+):
     async def _f():
-        docs = await testimonial_collection.find({"is_approved": True, "is_published": True}).sort("display_order", 1).to_list(length=20)
+        docs = await testimonial_collection.find({"is_approved": True, "is_published": True}).sort("display_order", 1).skip(skip).limit(limit).to_list(length=limit)
         return clean_list(docs)
-    return await FastCache.cached_or_fetch("public_testimonials", 60, _f)
+    return await FastCache.cached_or_fetch(f"public_testimonials_{skip}_{limit}", 60, _f)
 
 
 def calculate_dynamic_status(doc):
@@ -411,11 +417,14 @@ async def get_public_workshops(skip: int = 0, limit: int = 10):
 
 
 @router.get("/contest-promotions", tags=["public"])
-async def get_public_contest_promotions():
+async def get_public_contest_promotions(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(10, ge=1, le=100),
+):
     async def _f():
-        docs = await contest_promotion_collection.find({"is_published": True, "is_visible": True}).sort("display_order", 1).to_list(length=10)
+        docs = await contest_promotion_collection.find({"is_published": True, "is_visible": True}).sort("display_order", 1).skip(skip).limit(limit).to_list(length=limit)
         return clean_list(docs)
-    return await FastCache.cached_or_fetch("public_contest_promotions", 30, _f)
+    return await FastCache.cached_or_fetch(f"public_contest_promotions_{skip}_{limit}", 30, _f)
 
 @router.get("/app-promotion", tags=["public"])
 async def get_public_app_promotion():
@@ -440,11 +449,14 @@ async def get_public_contact():
     return await FastCache.cached_or_fetch("public_contact", 30, _f)
 
 @router.get("/important-links", tags=["public"])
-async def get_public_links():
+async def get_public_links(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+):
     async def _f():
-        docs = await important_link_collection.find({"is_enabled": True}).sort("display_order", 1).to_list(length=50)
+        docs = await important_link_collection.find({"is_enabled": True}).sort("display_order", 1).skip(skip).limit(limit).to_list(length=limit)
         return clean_list(docs)
-    return await FastCache.cached_or_fetch("public_important_links", 30, _f)
+    return await FastCache.cached_or_fetch(f"public_important_links_{skip}_{limit}", 30, _f)
 
 
 @router.get("/share/event/{event_id}", response_model=ShareLinkResponse, tags=["share", "public"])

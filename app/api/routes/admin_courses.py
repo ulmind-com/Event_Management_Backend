@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import Response
 from typing import Optional
 from bson import ObjectId
@@ -26,9 +26,13 @@ def clean_list(docs):
     return [clean(doc) for doc in docs]
 
 @router.get("/")
-async def list_courses(admin=Depends(get_current_admin)):
-    """List all courses."""
-    docs = await course_collection.find({"is_deleted": {"$ne": True}, "course_type": "course"}).sort("display_order", 1).to_list(length=500)
+async def list_courses(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=500),
+    admin=Depends(get_current_admin),
+):
+    """List courses with pagination."""
+    docs = await course_collection.find({"is_deleted": {"$ne": True}, "course_type": "course"}).sort("display_order", 1).skip(skip).limit(limit).to_list(length=limit)
     return clean_list(docs)
 
 @router.post("/")
@@ -129,8 +133,14 @@ async def delete_course(cid: str, admin=Depends(get_current_admin)):
     return {"message": "Course deleted"}
 
 @router.get("/{cid}/registrations")
-async def list_course_registrations(cid: str, status: Optional[str] = None, admin=Depends(get_current_admin)):
-    """View registered candidates for a specific course."""
+async def list_course_registrations(
+    cid: str,
+    status: Optional[str] = None,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=1000),
+    admin=Depends(get_current_admin),
+):
+    """View registered candidates for a specific course with pagination."""
     # Ensure it's a course
     comp = await course_collection.find_one({"_id": oid(cid), "course_type": "course"})
     if not comp: raise HTTPException(status_code=404, detail="Course not found")
@@ -138,7 +148,7 @@ async def list_course_registrations(cid: str, status: Optional[str] = None, admi
     q = {"activity_id": cid, "activity_type": "course"}
     if status: q["status"] = status
     
-    docs = await registration_collection.find(q).sort("created_at", -1).to_list(length=5000)
+    docs = await registration_collection.find(q).sort("created_at", -1).skip(skip).limit(limit).to_list(length=limit)
     return clean_list(docs)
 
 @router.get("/{cid}/registration-stats")

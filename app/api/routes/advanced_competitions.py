@@ -124,33 +124,40 @@ def calculate_age(dob_val: Any) -> int:
 
 
 @router.get("/v1/competitions/by-category")
-async def get_competitions_grouped_by_category():
-    """Returns all published competitions grouped by category."""
-    comps = await competition_collection.find({"is_published": True}).sort("created_at", -1).to_list(length=200)
-    by_cat: Dict[str, List[Dict[str, Any]]] = {}
-    for c in comps:
-        c["_id"] = str(c["_id"])
-        reg_eval = evaluate_competition_registration_status(c)
-        c["registration_status"] = reg_eval["registration_status"]
-        c["is_registration_open"] = reg_eval["is_registration_open"]
-        c["can_register"] = reg_eval["can_register"]
-        enrich_competition_submission_config(c)
-        ShareService.enrich_competition(c)
-        
-        cats = [cat.get("name") for cat in c.get("categories", []) if isinstance(cat, dict) and cat.get("name")]
-        if not cats and c.get("category"):
-            cats = [c["category"]]
-        if not cats:
-            cats = ["General"]
+async def get_competitions_grouped_by_category(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+):
+    """Returns published competitions grouped by category with pagination and caching."""
+    async def _f():
+        comps = await competition_collection.find({"is_published": True}).sort("created_at", -1).skip(skip).limit(limit).to_list(length=limit)
+        by_cat: Dict[str, List[Dict[str, Any]]] = {}
+        for c in comps:
+            c["_id"] = str(c["_id"])
+            reg_eval = evaluate_competition_registration_status(c)
+            c["registration_status"] = reg_eval["registration_status"]
+            c["is_registration_open"] = reg_eval["is_registration_open"]
+            c["can_register"] = reg_eval["can_register"]
+            enrich_competition_submission_config(c)
+            ShareService.enrich_competition(c)
             
-        for cat_name in cats:
-            by_cat.setdefault(cat_name, []).append(c)
-            
-    return {
-        "categories": list(by_cat.keys()),
-        "by_category": by_cat,
-        "grouped": [{"category": k, "count": len(v), "competitions": v} for k, v in by_cat.items()]
-    }
+            cats = [cat.get("name") for cat in c.get("categories", []) if isinstance(cat, dict) and cat.get("name")]
+            if not cats and c.get("category"):
+                cats = [c["category"]]
+            if not cats:
+                cats = ["General"]
+                
+            for cat_name in cats:
+                by_cat.setdefault(cat_name, []).append(c)
+                
+        return {
+            "categories": list(by_cat.keys()),
+            "by_category": by_cat,
+            "grouped": [{"category": k, "count": len(v), "competitions": v} for k, v in by_cat.items()],
+            "skip": skip,
+            "limit": limit,
+        }
+    return await FastCache.cached_or_fetch(f"adv_comps_bycat_{skip}_{limit}", 20, _f)
 
 
 @router.get("/v1/competitions/{comp_id}")

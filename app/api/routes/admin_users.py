@@ -56,6 +56,8 @@ async def list_active_users(
     role: Optional[str] = None,
     search: Optional[str] = None,
     is_verified: Optional[bool] = None,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=500),
     admin: dict = Depends(get_current_admin)
 ):
     """List all ACTIVE users (not in recycle bin) with optional search and verification filter."""
@@ -88,7 +90,7 @@ async def list_active_users(
             q["$and"].append({"$or": search_clause})
         else:
             q["$or"] = search_clause
-    docs = await user_collection.find(q).sort("created_at", -1).to_list(length=500)
+    docs = await user_collection.find(q).sort("created_at", -1).skip(skip).limit(limit).to_list(length=limit)
     return [clean(d) for d in docs]
 
 
@@ -123,10 +125,14 @@ async def soft_delete_user(identifier: str, admin: dict = Depends(get_current_ad
     return {"message": "User moved to recycle bin. Their email has been freed for new registration."}
 
 @router.get("/recycle-bin")
-async def list_deleted_users(admin: dict = Depends(get_current_admin)):
+async def list_deleted_users(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=500),
+    admin: dict = Depends(get_current_admin),
+):
     """List users currently in the recycle bin."""
     await ensure_ttl_index()
-    docs = await user_collection.find({"is_deleted": True}).sort("deleted_at", -1).to_list(length=500)
+    docs = await user_collection.find({"is_deleted": True}).sort("deleted_at", -1).skip(skip).limit(limit).to_list(length=limit)
     return [clean(d) for d in docs]
 
 @router.post("/recycle-bin/{user_id}/restore")

@@ -1,4 +1,4 @@
-﻿from fastapi import APIRouter, Depends, HTTPException
+﻿from fastapi import APIRouter, Depends, HTTPException, Query
 from bson import ObjectId
 from app.api.deps import get_current_user
 from app.core.database import order_collection, merchandise_collection
@@ -40,8 +40,12 @@ async def order_merchandise(req: OrderReq, current_user: dict = Depends(get_curr
     return {"message": "Order created successfully", "order": order}
 
 @router.get("/")
-async def get_my_orders(current_user: dict = Depends(get_current_user)):
-    orders = await order_collection.find({"email": current_user["email"]}).to_list(length=100)
+async def get_my_orders(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    current_user: dict = Depends(get_current_user),
+):
+    orders = await order_collection.find({"email": current_user["email"]}).sort("created_at", -1).skip(skip).limit(limit).to_list(length=limit)
     for o in orders:
         o["_id"] = str(o["_id"])
     return orders

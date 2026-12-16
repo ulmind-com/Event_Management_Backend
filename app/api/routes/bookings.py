@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Header
+from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Header, Query
 from typing import Optional, List, Dict, Any
 from bson import ObjectId
 from app.api.deps import get_current_user
@@ -660,7 +660,11 @@ async def create_booking(
         raise HTTPException(status_code=500, detail="Failed to create booking due to a database transaction error.")
 
 @router.get("/my")
-async def get_my_bookings(current_user: dict = Depends(get_current_user)):
+async def get_my_bookings(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    current_user: dict = Depends(get_current_user),
+):
     user_email = (current_user.get("email") or "").strip()
     now_utc = datetime.now(timezone.utc)
     bookings = await booking_collection.find({
@@ -683,7 +687,7 @@ async def get_my_bookings(current_user: dict = Depends(get_current_user)):
                 ]
             }
         ]
-    }).sort("booked_at", -1).to_list(length=100)
+    }).sort("booked_at", -1).skip(skip).limit(limit).to_list(length=limit)
     for b in bookings:
         b["_id"] = str(b["_id"])
         if b.get("event_id") and ObjectId.is_valid(b["event_id"]):
@@ -922,7 +926,11 @@ async def cancel_my_booking(booking_id: str, current_user: dict = Depends(get_cu
     return {"message": "Booking cancelled and inventory restored"}
 
 @router.get("/my-tickets")
-async def get_my_tickets(current_user: dict = Depends(get_current_user)):
+async def get_my_tickets(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    current_user: dict = Depends(get_current_user),
+):
     user_email = (current_user.get("email") or "").strip()
     tickets = await issued_ticket_collection.find({
         "$or": [
@@ -931,7 +939,7 @@ async def get_my_tickets(current_user: dict = Depends(get_current_user)):
             {"user_email": user_email},
             {"user_email": user_email.lower()}
         ]
-    }).sort("issued_at", -1).to_list(length=100)
+    }).sort("issued_at", -1).skip(skip).limit(limit).to_list(length=limit)
     for t in tickets:
         t["_id"] = str(t["_id"])
         

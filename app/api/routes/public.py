@@ -153,6 +153,7 @@ async def get_homepage():
 
         for c in competitions:
             c["_id"] = str(c["_id"])
+            c.pop("live_stage", None)  # Lineup belongs in /live-stage, not homepage payload
             if not c.get("card_image_url") and c.get("image_url"):
                 c["card_image_url"] = c.get("image_url")
             if not c.get("image_url") and c.get("card_image_url"):

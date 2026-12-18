@@ -300,6 +300,11 @@ def _extract_submission_media(sub: Optional[dict]) -> tuple[List[str], str]:
         if isinstance(v, str) and v.strip() and v.strip() not in urls:
             urls.insert(0, v.strip())
 
+    for k in ("video_url", "submission_url", "media_url", "audio_url"):
+        v = sub.get(k)
+        if isinstance(v, str) and v.strip() and v.strip() not in urls:
+            urls.append(v.strip())
+
     primary = urls[0] if urls else ""
     return urls, primary
 
@@ -2413,6 +2418,10 @@ async def list_competition_submissions_admin(
             "primary_image_url": primary_url,
             "artwork_url": primary_url,
             "image_url": primary_url,
+            "video_url": s.get("video_url"),
+            "audio_url": s.get("audio_url"),
+            "submission_url": s.get("submission_url") or primary_url,
+            "media_url": s.get("media_url") or primary_url,
             "status": str(s.get("status") or "SUBMITTED"),
             "is_published_for_voting": bool(s.get("is_published_for_voting", False)),
             "payment_status": str(reg.get("payment_status") or "PAID"),

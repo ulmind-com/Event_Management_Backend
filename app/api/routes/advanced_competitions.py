@@ -29,7 +29,7 @@ import json
 import re
 
 from app.services.audio_validator import AudioValidator, ALLOWED_AUDIO_EXTENSIONS, STRICT_VIDEO_EXTENSIONS, VIDEO_EXTENSIONS
-from app.services.cloudinary_srv import upload_image, upload_audio
+from app.services.cloudinary_srv import upload_image, upload_audio, upload_video
 from app.core.profile_lifecycle import check_profile_completion, assert_dob_modification_allowed
 from app.services.competition_lifecycle import (
     assert_registration_allowed,
@@ -989,6 +989,7 @@ async def submit_files(
     sub_cfg = comp.get("submission_format_config") or {}
     allow_file = bool(comp.get("allow_file_upload", sub_cfg.get("allow_file_upload", True)))
     allow_video = bool(comp.get("allow_video_link", sub_cfg.get("allow_video_link", False)))
+    allow_video_upload = bool(comp.get("allow_video_upload", sub_cfg.get("allow_video_upload", False)))
     allow_audio = bool(comp.get("allow_audio_upload", sub_cfg.get("allow_audio_upload", False)))
     require_all = bool(sub_cfg.get("require_all_fields", False))
 
@@ -1020,15 +1021,21 @@ async def submit_files(
         for vf in valid_field_names
     ]
 
-    # Graceful alias resolution when competition uses standard single file/image field
-    if (
-        len(norm_valid_fields) == 1
-        and norm_valid_fields[0] in ("file_submission", "artwork_image")
-        and len(normalized_provided) == 1
-        and normalized_provided[0].lower() in ("file", "file_submission", "image", "artwork", "artwork_image", "art", "picture", "photo")
-    ):
-        normalized_provided[0] = norm_valid_fields[0]
-        provided_fields[0] = valid_field_names[0]
+    # Graceful alias resolution when competition uses standard single submission field
+    if len(norm_valid_fields) == 1 and len(normalized_provided) == 1:
+        single_valid = norm_valid_fields[0]
+        prov_lower = normalized_provided[0].lower()
+        if single_valid in ("file_submission", "artwork_image") and prov_lower in (
+            "file", "file_submission", "image", "artwork", "artwork_image", "art", "picture", "photo",
+            "video", "video_file", "video_upload",
+        ):
+            normalized_provided[0] = single_valid
+            provided_fields[0] = valid_field_names[0]
+        elif single_valid in ("video_link", "video_file") and prov_lower in (
+            "video", "video_link", "video_file", "video_upload", "video_submission", "file", "file_submission",
+        ):
+            normalized_provided[0] = single_valid
+            provided_fields[0] = valid_field_names[0]
 
     # Validate that every provided field matches an enabled competition field
     if norm_valid_fields:
@@ -1071,6 +1078,7 @@ async def submit_files(
         field_type = (field_cfg.get("type") or "").upper()
         field_name_lower = norm_field_name.lower()
 
+        is_url_only_field = field_type == "URL"
         is_video_field = field_type == "VIDEO" or "video" in field_name_lower
         is_audio_field = field_type == "AUDIO" or "audio" in field_name_lower
         is_image_field = field_type == "IMAGE"
@@ -1079,7 +1087,7 @@ async def submit_files(
         # 1. Check if submission is a web link (YouTube video link)
         link_url = await AudioValidator.validate_and_extract_link(file_obj, field_name)
         if link_url:
-            if not allow_video:
+            if not (allow_video or allow_video_upload):
                 raise HTTPException(
                     status_code=400,
                     detail=f"Video link submissions are not allowed for this competition."
@@ -1091,7 +1099,7 @@ async def submit_files(
                 continue
 
             # Link was provided, but is not a valid YouTube link
-            if is_video_field or is_dual_field:
+            if is_video_field or is_dual_field or is_url_only_field:
                 raise HTTPException(
                     status_code=400,
                     detail=f"For video entries in '{field_name}', only valid YouTube links (e.g. https://www.youtube.com/watch?v=... or https://youtu.be/...) are accepted."
@@ -1106,7 +1114,6 @@ async def submit_files(
                 continue
 
         # 2. It is a binary file upload.
-        # Check if user tried to upload a direct video file (allow audio-only WhatsApp .opus/.ogg/.3gp/.webm when targeting audio):
         filename_lower = (file_obj.filename or "").lower()
         file_ext = os.path.splitext(filename_lower)[1]
         ct = (file_obj.content_type or "").split(";")[0].strip().lower()
@@ -1115,28 +1122,48 @@ async def submit_files(
             file_ext in ALLOWED_AUDIO_EXTENSIONS
             or ct.startswith("audio/")
             or ct == "application/ogg"
-            or is_audio_field
+            or (is_audio_field and not is_video_field)
         )
-        is_convertible_video_for_audio = is_audio_field and (
-            file_ext in VIDEO_EXTENSIONS or ct.startswith("video/")
+        is_video_candidate = (
+            file_ext in VIDEO_EXTENSIONS
+            or ct.startswith("video/")
         )
-
-        is_disallowed_video = (
+        is_convertible_video_for_audio = is_audio_field and not is_video_field and is_video_candidate
+        is_direct_video_upload = (
             not is_convertible_video_for_audio
             and (
                 file_ext in STRICT_VIDEO_EXTENSIONS
                 or (file_ext in VIDEO_EXTENSIONS and not is_audio_candidate)
                 or (ct.startswith("video/") and not is_audio_candidate and not ct.startswith("video/ogg"))
+                or (is_video_field and not is_audio_candidate)
             )
         )
-        if is_disallowed_video:
+
+        # Reject binary files in URL-only fields and video files in IMAGE-only fields
+        if is_url_only_field:
             raise HTTPException(
                 status_code=400,
-                detail=f"Direct video file uploads are not supported for '{field_name}'. Please provide a YouTube link instead."
+                detail=f"Field '{field_name}' only accepts a valid YouTube URL link, not a binary file upload."
             )
+        if is_image_field:
+            allowed_img_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+            if file_ext not in allowed_img_exts and not ct.startswith("image/"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Only image files (PNG, JPG, JPEG, WEBP, GIF) are allowed for '{field_name}'."
+                )
 
-        # 3. Audio upload verification (also accepts video/MPEG files and converts to MP3)
-        if is_audio_field or is_convertible_video_for_audio or (is_audio_candidate and not allow_file):
+        # 3. Direct video upload verification (.mp4, .mov, .avi, .mkv, etc.)
+        if is_direct_video_upload:
+            if not (allow_video_upload or allow_video or allow_file):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Video file uploads are not allowed for this competition."
+                )
+            max_vid_mb = float(field_cfg.get("max_size_mb") or 150.0)
+            await AudioValidator.validate_video_file(file_obj, field_name, max_size_mb=max_vid_mb)
+        # 4. Audio upload verification (also accepts video/MPEG files on AUDIO fields and converts to MP3)
+        elif is_audio_field or is_convertible_video_for_audio or (is_audio_candidate and not allow_file):
             if not allow_audio:
                 raise HTTPException(
                     status_code=400,
@@ -1144,21 +1171,14 @@ async def submit_files(
                 )
             await AudioValidator.validate_audio_file(file_obj, field_name, allow_video_to_audio=True)
         else:
-            # 4. General / Image file upload verification
+            # 5. General / Image file upload verification
             if not allow_file:
                 raise HTTPException(
                     status_code=400,
                     detail=f"File uploads are not allowed for this competition."
                 )
-            if is_image_field:
-                allowed_img_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
-                if file_ext not in allowed_img_exts and not ct.startswith("image/"):
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Only image files (PNG, JPG, JPEG, WEBP, GIF) are allowed for '{field_name}'."
-                    )
 
-        # 5. Stream to Cloudinary (transcode uploaded audio/music to universal MP3 for Admin/Stage playback)
+        # 6. Stream to Cloudinary
         await file_obj.seek(0)
         file_bytes = await file_obj.read()
         if not file_bytes:
@@ -1167,11 +1187,18 @@ async def submit_files(
                 detail=f"Uploaded file for '{field_name}' is empty."
             )
 
-        if is_audio_field or is_audio_candidate:
+        if (is_audio_field and not is_direct_video_upload) or (is_audio_candidate and not is_direct_video_upload):
             cloud_url = await asyncio.to_thread(
                 upload_audio,
                 file_bytes,
                 folder="eventora/submissions",
+                filename=file_obj.filename,
+            )
+        elif is_direct_video_upload:
+            cloud_url = await asyncio.to_thread(
+                upload_video,
+                file_bytes,
+                folder="eventora/submissions/videos",
                 filename=file_obj.filename,
             )
         else:
@@ -1216,6 +1243,7 @@ async def submit_files(
     media_meta = CompetitionStageService._extract_submission_media({"files": merged_files})
     primary_sub_url = media_meta["submission_url"] or next(iter(merged_files.values()), None)
     primary_audio_url = media_meta["audio_url"]
+    primary_video_url = media_meta.get("video_url")
     p_name = str(reg.get("user_name") or user.get("full_name") or user.get("name") or user_email.split("@")[0].title())
     media_urls = [str(u) for u in merged_files.values() if isinstance(u, str) and u.strip()]
     primary_media_url = primary_sub_url or (media_urls[0] if media_urls else "")
@@ -1235,6 +1263,7 @@ async def submit_files(
             "registration_reference": reg.get("registration_reference") or f"CRG-{str(reg.get('_id', ''))[:8]}",
             "files": merged_files,
             "audio_url": primary_audio_url,
+            "video_url": primary_video_url,
             "submission_url": primary_sub_url,
             "media_url": primary_sub_url,
             "image_urls": media_urls,
@@ -1274,6 +1303,7 @@ async def submit_files(
             "description": clean_desc,
             "files": merged_files,
             "audio_url": primary_audio_url,
+            "video_url": primary_video_url,
             "submission_url": primary_sub_url,
             "media_url": primary_sub_url,
             "image_urls": media_urls,
@@ -1298,6 +1328,7 @@ async def submit_files(
                 "submitted_at": now_utc,
                 "submission_url": primary_sub_url,
                 "audio_url": primary_audio_url,
+                "video_url": primary_video_url,
                 "updated_at": now_utc,
             }},
         )
@@ -1311,6 +1342,7 @@ async def submit_files(
                     "live_stage.current_performer.media_files": media_meta["media_files"],
                     "live_stage.current_performer.submission_url": primary_sub_url,
                     "live_stage.current_performer.audio_url": primary_audio_url,
+                    "live_stage.current_performer.video_url": primary_video_url,
                 }},
             )
     except Exception:
@@ -1327,6 +1359,7 @@ async def submit_files(
             "submission_id": sub_id,
             "user_email": user_email,
             "audio_url": primary_audio_url,
+            "video_url": primary_video_url,
             "submission_url": primary_sub_url,
             "timestamp": now_utc.isoformat(),
         }
@@ -1343,6 +1376,7 @@ async def submit_files(
         "submission_id": sub_id,
         "files": merged_files,
         "audio_url": primary_audio_url,
+        "video_url": primary_video_url,
         "submission_url": primary_sub_url,
         "image_urls": media_urls,
         "primary_image_url": primary_media_url,

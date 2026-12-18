@@ -86,6 +86,7 @@ class JudgingCriterion(BaseModel):
 class SubmissionFormatConfig(BaseModel):
     allow_file_upload: bool = False
     allow_video_link: bool = False
+    allow_video_upload: bool = False
     allow_audio_upload: bool = False
     allowed_submission_types: List[str] = []
     require_all_fields: bool = False
@@ -246,6 +247,7 @@ class CompetitionCreateReq(BaseModel):
     allow_file_upload: Optional[bool] = None
     allow_image_upload: Optional[bool] = None
     allow_video_link: Optional[bool] = None
+    allow_video_upload: Optional[bool] = None
     allow_audio_upload: Optional[bool] = None
     submission_formats: Optional[List[str]] = None
     submission_format_config: Optional[SubmissionFormatConfig] = None
@@ -309,6 +311,7 @@ class CompetitionUpdateReq(BaseModel):
     allow_file_upload: Optional[bool] = None
     allow_image_upload: Optional[bool] = None
     allow_video_link: Optional[bool] = None
+    allow_video_upload: Optional[bool] = None
     allow_audio_upload: Optional[bool] = None
     submission_formats: Optional[List[str]] = None
     submission_format_config: Optional[SubmissionFormatConfig] = None

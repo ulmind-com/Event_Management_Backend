@@ -36693,6 +36693,17 @@
             ],
             "title": "Allow Video Link"
           },
+          "allow_video_upload": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allow Video Upload"
+          },
           "allow_audio_upload": {
             "anyOf": [
               {
@@ -37506,6 +37517,17 @@
               }
             ],
             "title": "Allow Video Link"
+          },
+          "allow_video_upload": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allow Video Upload"
           },
           "allow_audio_upload": {
             "anyOf": [
@@ -42289,6 +42311,11 @@
           "allow_video_link": {
             "type": "boolean",
             "title": "Allow Video Link",
+            "default": false
+          },
+          "allow_video_upload": {
+            "type": "boolean",
+            "title": "Allow Video Upload",
             "default": false
           },
           "allow_audio_upload": {

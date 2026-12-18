@@ -55,6 +55,10 @@ def _extract_pub_submission_media(sub: Optional[dict]) -> tuple[List[str], str]:
         v = sub.get(k)
         if isinstance(v, str) and v.strip() and v.strip() not in urls:
             urls.insert(0, v.strip())
+    for k in ("video_url", "submission_url", "media_url", "audio_url"):
+        v = sub.get(k)
+        if isinstance(v, str) and v.strip() and v.strip() not in urls:
+            urls.append(v.strip())
     return urls, (urls[0] if urls else "")
 
 router = APIRouter()
@@ -515,6 +519,10 @@ async def get_public_competition_submissions(
             "primary_image_url": primary_url,
             "artwork_url": primary_url,
             "image_url": primary_url,
+            "video_url": s.get("video_url"),
+            "audio_url": s.get("audio_url"),
+            "submission_url": s.get("submission_url") or primary_url,
+            "media_url": s.get("media_url") or primary_url,
             "audience_votes": v_power,
             "vote_count": v_cnt,
             "has_voted": has_voted,

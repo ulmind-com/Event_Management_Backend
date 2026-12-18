@@ -109,6 +109,8 @@ class CompetitionStageService:
             ".weba", ".mka", "/audio/",
         )
         audio_keywords = ("audio", "song", "track", "music", "sound", "vocal", "bgm")
+        video_exts = (".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".mpeg", ".mpg", ".flv", ".wmv", ".ogv")
+        video_keywords = ("video", "dance", "performance", "clip", "reel")
 
         def _add_media(label: str, raw_val: Any) -> None:
             if not isinstance(raw_val, str):
@@ -124,23 +126,29 @@ class CompetitionStageService:
             seen_urls.add(url)
 
             lu = url.lower()
+            lu_path = lu.split("?", 1)[0]
             lk = clean_label.lower()
             is_youtube = "youtube.com" in lu or "youtu.be" in lu
-            is_audio = (not is_youtube) and (
+            is_video_ext = any(lu_path.endswith(ext) or f"{ext}?" in lu for ext in video_exts)
+            is_audio = (not is_youtube) and (not is_video_ext) and (
                 any(ext in lu for ext in audio_exts)
-                or any(kw in lk for kw in audio_keywords)
+                or (any(kw in lk for kw in audio_keywords) and not any(vkw in lk for vkw in video_keywords))
+            )
+            is_video = is_youtube or is_video_ext or (
+                not is_audio and any(vkw in lk for vkw in video_keywords)
             )
             media_files.append({
                 "label": clean_label,
                 "url": url,
                 "is_audio": is_audio,
+                "is_video": is_video,
                 "is_youtube": is_youtube,
             })
 
         for k, v in raw_files.items():
             _add_media(k, v)
 
-        for fallback_key in ("audio_url", "submission_url", "video_link", "file_url", "media_url"):
+        for fallback_key in ("audio_url", "video_url", "submission_url", "video_link", "file_url", "media_url"):
             if sub.get(fallback_key):
                 _add_media(fallback_key.replace("_", " ").title(), sub.get(fallback_key))
 
@@ -154,12 +162,23 @@ class CompetitionStageService:
                     audio_url = item["url"]
                     break
 
-        submission_url = audio_url or (media_files[0]["url"] if media_files else None)
+        video_url: Optional[str] = None
+        raw_explicit_video = sub.get("video_url")
+        if isinstance(raw_explicit_video, str) and raw_explicit_video.strip().startswith(("http://", "https://")):
+            video_url = raw_explicit_video.strip()
+        else:
+            for item in media_files:
+                if item.get("is_video"):
+                    video_url = item["url"]
+                    break
+
+        submission_url = audio_url or video_url or (media_files[0]["url"] if media_files else None)
         return {
             "files": valid_files,
             "media_files": media_files,
             "submission_url": submission_url,
             "audio_url": audio_url,
+            "video_url": video_url,
         }
 
     @classmethod

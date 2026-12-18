@@ -274,3 +274,93 @@ class AudioValidator:
     async def validate_mp3_file(cls, file_obj: UploadFile, field_name: str) -> None:
         """Backward-compatible alias that validates any supported audio/music format."""
         await cls.validate_audio_file(file_obj, field_name)
+
+    @classmethod
+    async def validate_video_file(
+        cls,
+        file_obj: UploadFile,
+        field_name: str,
+        max_size_mb: float = 150.0,
+    ) -> None:
+        """
+        Validates direct video file uploads (.mp4, .mov, .avi, .mkv, .webm, .m4v, etc.):
+        1. Enforces supported video extensions or video/* MIME types.
+        2. Rejects empty files, spoofed HTML/XML text, PDFs, images, archives, and executables.
+        3. Enforces configurable maximum file size.
+        """
+        filename = file_obj.filename or ""
+        ext = os.path.splitext(filename)[1].lower()
+        ct = (file_obj.content_type or "").split(";")[0].strip().lower()
+
+        is_allowed_ext = ext in VIDEO_EXTENSIONS
+        is_explicit_non_video_mime = (
+            ct.startswith("image/")
+            or ct.startswith("text/")
+            or ct in (
+                "application/pdf",
+                "application/zip",
+                "application/x-zip-compressed",
+                "application/msword",
+                "application/json",
+            )
+        )
+        is_allowed_mime = (
+            not ct
+            or ct.startswith("video/")
+            or ct in CONVERTIBLE_VIDEO_MIMES
+            or ct in ("application/octet-stream", "binary/octet-stream", "application/x-matroska", "application/mp4")
+            or (is_allowed_ext and not is_explicit_non_video_mime)
+        )
+
+        if not (is_allowed_ext or (not ext and ct.startswith("video/"))):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Unsupported video format '{ext or 'unknown'}' for '{field_name}'. "
+                    f"Supported formats: MP4, MOV, AVI, MKV, WEBM, M4V."
+                ),
+            )
+
+        if ct and (is_explicit_non_video_mime or not is_allowed_mime):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid content type '{file_obj.content_type}' for '{field_name}'. Expected a video file (.mp4, .mov, .avi, .mkv).",
+            )
+
+        file_size = getattr(file_obj, "size", None)
+        max_bytes = int((max_size_mb or 150.0) * 1024 * 1024)
+        if isinstance(file_size, int) and file_size > max_bytes:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Video file for '{field_name}' exceeds maximum allowed size of {int(max_size_mb or 150)} MB.",
+            )
+
+        header = await file_obj.read(512)
+        await file_obj.seek(0)
+
+        if not header:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Uploaded video file for '{field_name}' is empty.",
+            )
+
+        for sig, label in FORBIDDEN_BINARY_SIGNATURES:
+            if header.startswith(sig):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Uploaded file for '{field_name}' is a {label}, not a valid video file.",
+                )
+
+        if header.lstrip().lower().startswith((b"<html", b"<!doctype", b"<script", b"<?xml")):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Uploaded file for '{field_name}' contains HTML/XML markup, not a valid video file.",
+            )
+
+        if header.startswith(b"RIFF") and len(header) >= 12:
+            riff_type = header[8:12]
+            if riff_type in (b"WEBP", b"WAVE"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Uploaded file for '{field_name}' is not a valid video container.",
+                )

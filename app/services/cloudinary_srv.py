@@ -239,6 +239,73 @@ def upload_audio(
     return upload_image(stream, folder=folder, resource_type="raw", filename=filename)
 
 
+def upload_video(
+    file_data: Any,
+    folder: str = "eventora/submissions/videos",
+    filename: Optional[str] = None,
+) -> Optional[str]:
+    """
+    Upload a direct video file (.mp4, .mov, .avi, .mkv, .webm, etc.) to Cloudinary
+    using `resource_type="video"` (and chunked `upload_large` for files over 20 MB).
+    Falls back to `resource_type="raw"` only if video ingestion rejects an exotic codec.
+    """
+    if not settings.CLOUDINARY_CLOUD_NAME or not settings.CLOUDINARY_API_KEY:
+        logger.error("Cloudinary credentials not configured in settings.")
+        return None
+
+    size_bytes = 0
+    if isinstance(file_data, (bytes, bytearray)):
+        size_bytes = len(file_data)
+        stream = io.BytesIO(file_data)
+    else:
+        stream = file_data
+        if hasattr(stream, "seek") and hasattr(stream, "tell"):
+            try:
+                cur_pos = stream.tell()
+                stream.seek(0, io.SEEK_END)
+                size_bytes = stream.tell()
+                stream.seek(cur_pos)
+            except Exception:
+                size_bytes = 0
+
+    clean_filename = os.path.basename(filename) if filename else None
+    video_options: dict[str, Any] = {
+        "folder": folder,
+        "resource_type": "video",
+    }
+    if clean_filename:
+        video_options["use_filename"] = True
+        video_options["unique_filename"] = True
+        video_options["filename_override"] = clean_filename
+
+    # Strategy 1: Native Cloudinary video resource upload (chunked for large videos > 20 MB)
+    try:
+        if hasattr(stream, "seek"):
+            try:
+                stream.seek(0)
+            except Exception:
+                pass
+        if size_bytes > 20 * 1024 * 1024 and hasattr(cloudinary.uploader, "upload_large"):
+            response = cloudinary.uploader.upload_large(
+                stream,
+                chunk_size=6 * 1024 * 1024,
+                **video_options,
+            )
+        else:
+            response = cloudinary.uploader.upload(stream, **video_options)
+        secure_url = response.get("secure_url")
+        if secure_url and is_valid_cloudinary_url(secure_url):
+            logger.info(f"Video uploaded to Cloudinary: {secure_url}")
+            return secure_url
+        elif secure_url:
+            logger.error(f"Cloudinary video upload returned invalid/untrusted URL: {secure_url}")
+    except Exception as exc:
+        logger.warning(f"Cloudinary native video upload failed ({exc}); retrying with resource_type='raw'...")
+
+    # Strategy 2: Fallback to raw storage so rare/custom codecs don't block submission
+    return upload_image(stream, folder=folder, resource_type="raw", filename=filename)
+
+
 def extract_cloudinary_asset(url: Optional[str]) -> Optional[Tuple[str, str]]:
     """
     Extract (resource_type, public_id) from a Cloudinary delivery URL so stored media can be deleted.

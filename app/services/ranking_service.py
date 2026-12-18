@@ -145,14 +145,20 @@ class RankingService:
             if "comments" in p: result["comments"] = p["comments"]
             if "is_present" in p: result["is_present"] = p["is_present"]
             if "attendance_status" in p: result["attendance_status"] = p["attendance_status"]
+            if "submission_id" in p: result["submission_id"] = p["submission_id"]
+            if "artwork_url" in p: result["artwork_url"] = p["artwork_url"]
+            if "primary_image_url" in p: result["primary_image_url"] = p["primary_image_url"]
+            if "image_urls" in p: result["image_urls"] = p["image_urls"]
+            if "files" in p: result["files"] = p["files"]
+            if "title" in p: result["title"] = p["title"]
             result["total_score"] = result.get("total_score", result["final_score"])
             result["score"] = result.get("score", result["final_score"])
             result["points"] = result.get("points", result["final_score"])
             
             leaderboard.append(result)
             
-        # Sort descending by final_score
-        leaderboard.sort(key=lambda x: x["final_score"], reverse=True)
+        # Sort descending by final_score, then raw_audience_votes
+        leaderboard.sort(key=lambda x: (x["final_score"], x.get("raw_audience_votes", 0)), reverse=True)
         
         # Assign ranks
         for idx, item in enumerate(leaderboard, 1):

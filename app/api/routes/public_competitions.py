@@ -1,15 +1,61 @@
 import asyncio
-from fastapi import APIRouter, HTTPException, Depends, Query
+from fastapi import APIRouter, HTTPException, Depends, Query, Header
 from typing import Optional, List, Dict, Any
 from bson import ObjectId
 from app.core.cache import FastCache
-from app.core.database import judge_feedback_collection, competition_collection, leaderboard_result_collection
+from app.core.security import decode_token
+from app.core.database import (
+    judge_feedback_collection,
+    competition_collection,
+    leaderboard_result_collection,
+    user_collection,
+)
 from app.services.competition_stage_service import CompetitionStageService
 from app.services.competition_lifecycle import dedupe_id_variants
 from app.services.competition_round_service import (
     CompetitionRoundService,
     is_public_leaderboard_enabled,
 )
+
+
+async def _get_optional_voter_email(authorization: Optional[str]) -> Optional[str]:
+    """Safely extracts authenticated user email from Bearer header without failing public callers."""
+    if not authorization or not isinstance(authorization, str):
+        return None
+    parts = authorization.strip().split(" ", 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    payload = decode_token(parts[1].strip())
+    if not payload or not payload.get("sub"):
+        return None
+    return str(payload["sub"]).strip().lower()
+
+
+def _extract_pub_submission_media(sub: Optional[dict]) -> tuple[List[str], str]:
+    """Extracts ordered media/image URLs and primary URL from a submission document."""
+    if not sub or not isinstance(sub, dict):
+        return [], ""
+    urls: List[str] = []
+    if isinstance(sub.get("image_urls"), list):
+        for u in sub["image_urls"]:
+            if isinstance(u, str) and u.strip() and u.strip() not in urls:
+                urls.append(u.strip())
+    files = sub.get("files")
+    if isinstance(files, dict):
+        for val in files.values():
+            if isinstance(val, str) and val.strip() and val.strip() not in urls:
+                urls.append(val.strip())
+    elif isinstance(files, list):
+        for val in files:
+            if isinstance(val, str) and val.strip() and val.strip() not in urls:
+                urls.append(val.strip())
+    elif isinstance(files, str) and files.strip() and files.strip() not in urls:
+        urls.append(files.strip())
+    for k in ("primary_image_url", "artwork_url", "image_url"):
+        v = sub.get(k)
+        if isinstance(v, str) and v.strip() and v.strip() not in urls:
+            urls.insert(0, v.strip())
+    return urls, (urls[0] if urls else "")
 
 router = APIRouter()
 
@@ -251,7 +297,260 @@ async def public_results(comp_id: str, category: Optional[str] = Query(None)):
                 if (x.get("category") or "").strip().lower() == c_clean.lower()
             ]
         snapshot["category"] = c_clean
+    snapshot["winners"] = snapshot.get("winners") or snapshot.get("leaderboard", [])[:3]
     return snapshot
+
+
+@router.get("/competitions/{comp_id}/winners")
+async def public_winners(
+    comp_id: str,
+    top_n: int = Query(3, ge=1, le=50),
+    category: Optional[str] = Query(None),
+):
+    """Public API: Returns published winners (ranked strictly by votes if judging is OFF, or combined score)."""
+    res = await public_results(comp_id=comp_id, category=category)
+    lb = res.get("leaderboard", [])
+    return {
+        "competition_id": str(res.get("competition_id") or comp_id),
+        "is_published": True,
+        "ranking_mode": res.get("ranking_mode", "AUDIENCE_VOTING_ONLY"),
+        "category": category,
+        "winners": lb[:top_n],
+        "total_ranked": len(lb),
+    }
+
+
+@router.get("/competitions/{comp_id}/submissions")
+@router.get("/competitions/{comp_id}/gallery")
+@router.get("/competitions/{comp_id}/voting-entries")
+@router.get("/competitions/{comp_id}/contestants")
+async def get_public_competition_submissions(
+    comp_id: str,
+    category: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    sort_by: Optional[str] = Query("votes", description="Sort order: 'votes', 'recent', or 'name'"),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=500),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+):
+    """
+    Public Website Endpoint:
+    Returns submitted artworks / pictures for a competition ONLY after admin publishes them,
+    along with live audience vote counts and whether the current logged-in user has voted.
+    """
+    comp = None
+    if ObjectId.is_valid(comp_id):
+        comp = await competition_collection.find_one({"_id": ObjectId(comp_id)})
+    if not comp:
+        comp = await competition_collection.find_one({"$or": [{"_id": str(comp_id)}, {"id": str(comp_id)}]})
+    if not comp:
+        raise HTTPException(status_code=404, detail="Competition not found")
+
+    is_comp_published = bool(
+        comp.get("is_published") is True
+        or str(comp.get("status", "")).strip().upper() == "PUBLISHED"
+    )
+    if not is_comp_published:
+        raise HTTPException(status_code=404, detail="Competition is not published.")
+
+    comp_id_str = str(comp["_id"])
+    comp_match: List[Any] = [comp_id_str, str(comp_id)]
+    if ObjectId.is_valid(comp_id_str):
+        comp_match.append(ObjectId(comp_id_str))
+    comp_match = list({(type(x).__name__, str(x)): x for x in comp_match}.values())
+
+    is_gallery_published = bool(
+        comp.get("submissions_published")
+        or comp.get("gallery_published")
+        or comp.get("public_voting_gallery_enabled")
+    )
+
+    if is_gallery_published:
+        sub_query: Dict[str, Any] = {
+            "competition_id": {"$in": comp_match},
+            "status": {"$in": ["APPROVED", "SUBMITTED", "COMPLETED"]},
+            "is_published_for_voting": {"$ne": False},
+        }
+    else:
+        sub_query = {
+            "competition_id": {"$in": comp_match},
+            "status": {"$in": ["APPROVED", "SUBMITTED", "COMPLETED"]},
+            "is_published_for_voting": True,
+        }
+
+    if category and category.strip() and category.strip().upper() != "ALL":
+        import re as _re
+        sub_query["category"] = {"$regex": f"^{_re.escape(category.strip())}$", "$options": "i"}
+
+    visible_subs = await competition_submission_collection.find(sub_query).sort("submitted_at", -1).to_list(length=5000)
+
+    voter_email = await _get_optional_voter_email(authorization)
+    can_user_vote = bool(comp.get("audience_voting_enabled") and str(comp.get("voting_status", "OPEN")).upper() == "OPEN")
+    user_voted_targets: set[str] = set()
+
+    if voter_email:
+        # Participants of this competition cannot vote
+        voter_has_sub = await competition_submission_collection.find_one({
+            "competition_id": {"$in": comp_match},
+            "user_email": voter_email,
+        })
+        voter_has_reg = None if voter_has_sub else await competition_registration_collection.find_one({
+            "competition_id": {"$in": comp_match},
+            "$or": [{"user_email": voter_email}, {"email": voter_email}],
+        })
+        if voter_has_sub or voter_has_reg:
+            can_user_vote = False
+        else:
+            curr_round = comp.get("current_round") or 1
+            v_q: Dict[str, Any] = {
+                "competition_id": {"$in": comp_match},
+                "voter_email": {"$in": [voter_email, voter_email.upper()]},
+            }
+            if curr_round == 1:
+                v_q["$and"] = [{"$or": [{"round_number": 1}, {"round_number": {"$exists": False}}, {"round_number": None}]}]
+            else:
+                v_q["round_number"] = curr_round
+            existing_votes = await audience_vote_collection.find(v_q).to_list(length=500)
+            for ev in existing_votes:
+                if ev.get("submission_id"):
+                    user_voted_targets.add(str(ev["submission_id"]).strip().lower())
+                if ev.get("participant_id"):
+                    user_voted_targets.add(str(ev["participant_id"]).strip().lower())
+
+    if not visible_subs:
+        return {
+            "competition_id": comp_id_str,
+            "competition_title": comp.get("title", "Competition"),
+            "submissions_published": bool(is_gallery_published),
+            "can_view_gallery": bool(is_gallery_published),
+            "audience_voting_enabled": bool(comp.get("audience_voting_enabled", False)),
+            "judge_scoring_enabled": bool(comp.get("judge_scoring_enabled", False)),
+            "voting_status": str(comp.get("voting_status", "CLOSED")),
+            "can_vote": False,
+            "can_user_vote": can_user_vote and bool(is_gallery_published),
+            "total_submissions": 0,
+            "total_votes": 0,
+            "submissions": [],
+            "entries": [],
+            "contestants": [],
+            "message": "Submissions have not been published by admin yet." if not is_gallery_published else "No submissions available yet.",
+        }
+
+    # Aggregate votes for this competition (active round or overall)
+    curr_round = comp.get("current_round") or 1
+    vote_filter: Dict[str, Any] = {"competition_id": {"$in": comp_match}}
+    if comp.get("rounds") and len(comp.get("rounds", [])) > 1:
+        if curr_round == 1:
+            vote_filter["$or"] = [{"round_number": 1}, {"round_number": {"$exists": False}}, {"round_number": None}]
+        else:
+            vote_filter["round_number"] = curr_round
+
+    all_votes = await audience_vote_collection.find(vote_filter).to_list(length=20000)
+    sub_id_to_email = {str(s["_id"]): (s.get("user_email") or "").strip().lower() for s in visible_subs}
+    vote_power_by_email: Dict[str, int] = {}
+    vote_count_by_email: Dict[str, int] = {}
+    for v in all_votes:
+        raw_pid = str(v.get("participant_id") or "").strip()
+        raw_sid = str(v.get("submission_id") or "").strip()
+        target_em = (sub_id_to_email.get(raw_sid) or sub_id_to_email.get(raw_pid) or raw_pid).strip().lower()
+        if target_em:
+            vote_power_by_email[target_em] = vote_power_by_email.get(target_em, 0) + int(v.get("voting_power") or 1)
+            vote_count_by_email[target_em] = vote_count_by_email.get(target_em, 0) + 1
+
+    emails = list({(s.get("user_email") or "").strip().lower() for s in visible_subs if s.get("user_email")})
+    users_map: Dict[str, dict] = {}
+    if emails:
+        usrs = await user_collection.find({"email": {"$in": emails}}).to_list(length=len(emails) * 2)
+        users_map = {(u.get("email") or "").strip().lower(): u for u in usrs}
+
+    entries: List[Dict[str, Any]] = []
+    search_clean = search.strip().lower() if search and search.strip() else None
+
+    for s in visible_subs:
+        s_id = str(s["_id"])
+        em = (s.get("user_email") or "").strip().lower()
+        usr = users_map.get(em, {})
+        p_name = str(
+            usr.get("full_name")
+            or usr.get("name")
+            or s.get("user_name")
+            or (em.split("@")[0].replace(".", " ").title() if "@" in em else "Contestant")
+        )
+        p_cat = str(s.get("category") or comp.get("category") or "General")
+        urls, primary_url = _extract_pub_submission_media(s)
+
+        if search_clean:
+            haystack = f"{p_name} {s.get('title') or ''} {s.get('description') or ''} {p_cat}".lower()
+            if search_clean not in haystack:
+                continue
+
+        is_v = bool(
+            usr.get("is_verified")
+            or usr.get("is_id_verified")
+            or usr.get("is_govt_id_verified")
+            or usr.get("verified_badge")
+            or usr.get("verified_tick")
+            or usr.get("kyc_status") == "VERIFIED"
+        )
+        has_voted = bool(s_id.lower() in user_voted_targets or (em and em in user_voted_targets))
+        v_power = vote_power_by_email.get(em, 0)
+        v_cnt = vote_count_by_email.get(em, 0)
+
+        entries.append({
+            "_id": s_id,
+            "submission_id": s_id,
+            "participant_id": em or s_id,
+            "competition_id": comp_id_str,
+            "user_name": p_name,
+            "name": p_name,
+            "profile_photo": str(usr.get("profile_photo") or usr.get("avatar") or ""),
+            "is_verified": is_v,
+            "verified_badge": is_v,
+            "verified_tick": is_v,
+            "category": p_cat,
+            "title": s.get("title"),
+            "description": s.get("description"),
+            "files": s.get("files", {}),
+            "image_urls": urls,
+            "primary_image_url": primary_url,
+            "artwork_url": primary_url,
+            "image_url": primary_url,
+            "audience_votes": v_power,
+            "vote_count": v_cnt,
+            "has_voted": has_voted,
+            "submitted_at": s.get("submitted_at"),
+            "published_at": s.get("published_at"),
+        })
+
+    if sort_by == "name":
+        entries.sort(key=lambda x: (x.get("user_name") or "").lower())
+    elif sort_by == "recent":
+        entries.sort(key=lambda x: str(x.get("submitted_at") or ""), reverse=True)
+    else:
+        entries.sort(key=lambda x: x.get("audience_votes", 0), reverse=True)
+
+    for idx, entry in enumerate(entries, start=1):
+        entry["rank"] = idx
+
+    paged = entries[skip : skip + limit]
+    return {
+        "competition_id": comp_id_str,
+        "competition_title": comp.get("title", "Competition"),
+        "submissions_published": True,
+        "can_view_gallery": True,
+        "audience_voting_enabled": bool(comp.get("audience_voting_enabled", False)),
+        "judge_scoring_enabled": bool(comp.get("judge_scoring_enabled", False)),
+        "voting_status": str(comp.get("voting_status", "CLOSED")),
+        "can_vote": bool(comp.get("audience_voting_enabled") and str(comp.get("voting_status", "OPEN")).upper() == "OPEN"),
+        "can_user_vote": can_user_vote,
+        "total_submissions": len(entries),
+        "total_votes": sum(vote_power_by_email.values()),
+        "skip": skip,
+        "limit": limit,
+        "submissions": paged,
+        "entries": paged,
+        "contestants": paged,
+    }
 
 @router.get("/competitions/{comp_id}/contestants/{submission_id}/feedbacks")
 async def public_feedbacks(
@@ -316,8 +615,8 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
     
     if not comp.get("audience_voting_enabled"):
         raise HTTPException(status_code=400, detail="Audience voting is not enabled for this competition.")
-        
-    if not comp.get("audience_voting_enabled") and comp.get("voting_status", "OPEN") != "OPEN":
+
+    if str(comp.get("voting_status", "OPEN")).upper() != "OPEN":
         raise HTTPException(status_code=400, detail="Voting is currently closed.")
 
     comp_id_str = str(comp["_id"])
@@ -365,6 +664,14 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
 
     if not submission and not registration:
         raise HTTPException(status_code=400, detail="Participant is not an eligible contestant.")
+
+    if submission:
+        if str(submission.get("status", "")).upper() == "REJECTED":
+            raise HTTPException(status_code=400, detail="Rejected submissions cannot receive votes.")
+        if submission.get("is_published_for_voting") is False and comp.get("submissions_published") is not True:
+            raise HTTPException(status_code=400, detail="Submissions have not been published for public voting yet.")
+    elif comp.get("allow_image_upload") and not comp.get("submissions_published"):
+        raise HTTPException(status_code=400, detail="Submissions have not been published for public voting yet.")
 
     # Target contestant info
     target_email = ""
@@ -442,7 +749,7 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
     dup_query = {
         "competition_id": {"$in": comp_id_match},
         "$or": dup_filters,
-        "voter_email": user["email"]
+        "voter_email": {"$in": [voter_email, user["email"]]}
     }
     if target_round == 1:
         dup_query["$and"] = [{"$or": [{"round_number": 1}, {"round_number": {"$exists": False}}, {"round_number": None}]}]
@@ -469,7 +776,7 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
         "competition_id": comp_id_str,
         "participant_id": canonical_pid,
         "submission_id": sub_id_str,
-        "voter_email": user["email"],
+        "voter_email": voter_email,
         "source": getattr(req, "source", "WEBSITE"),
         "is_paid_pack": getattr(req, "is_paid_pack", False),
         "voting_power": voting_power,
@@ -477,11 +784,33 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
         "created_at": datetime.now(timezone.utc)
     }
     await audience_vote_collection.insert_one(vote_doc)
+
+    FastCache.delete(f"pub_lb_{comp_id_str}")
+    FastCache.delete(f"pub_lb_{comp_id}")
+    FastCache.delete(f"pub_gallery_{comp_id_str}")
+    FastCache.delete(f"pub_gallery_{comp_id}")
     
     from app.core.websocket import ws_manager
     await ws_manager.broadcast_to_competition(comp_id_str, {"type": "LEADERBOARD_UPDATED", "round_number": target_round})
+
+    # Compute updated vote total for target contestant
+    v_match = [{"participant_id": canonical_pid}]
+    if sub_id_str:
+        v_match.extend([{"participant_id": sub_id_str}, {"submission_id": sub_id_str}])
+    agg = await audience_vote_collection.aggregate([
+        {"$match": {"competition_id": {"$in": comp_id_match}, "$or": v_match}},
+        {"$group": {"_id": None, "total": {"$sum": {"$ifNull": ["$voting_power", 1]}}}}
+    ]).to_list(1)
+    updated_votes = int(agg[0]["total"]) if agg else voting_power
     
-    return {"message": "Vote submitted successfully", "round_number": target_round}
+    return {
+        "message": "Vote submitted successfully",
+        "round_number": target_round,
+        "submission_id": sub_id_str,
+        "participant_id": canonical_pid,
+        "voting_power": voting_power,
+        "audience_votes": updated_votes,
+    }
 
 def _paginate_leaderboard_payload(
     payload: Dict[str, Any],
@@ -663,11 +992,17 @@ async def _calc_provisional_leaderboard(
     for sub in submissions:
         email = sub.get("user_email")
         if email:
+            urls, primary_url = _extract_pub_submission_media(sub)
             participants_map[email] = {
                 "user_email": email,
                 "submission_id": str(sub["_id"]),
-                "sub_name": sub.get("name"),
+                "sub_name": sub.get("user_name") or sub.get("name"),
                 "category": sub.get("category"),
+                "files": sub.get("files", {}),
+                "image_urls": urls,
+                "primary_image_url": primary_url,
+                "artwork_url": primary_url,
+                "title": sub.get("title"),
             }
 
     for reg in registrations:
@@ -826,6 +1161,12 @@ async def _calc_provisional_leaderboard(
             "name": display_name,
             "profile_photo": avatar,
             "category": p_category,
+            "submission_id": sub_id or None,
+            "artwork_url": p_info.get("artwork_url", ""),
+            "primary_image_url": p_info.get("primary_image_url", ""),
+            "image_urls": p_info.get("image_urls", []),
+            "files": p_info.get("files", {}),
+            "title": p_info.get("title"),
             "audience_votes": votes,
             "judge_score": total_judge,
             "is_verified": is_user_verified,

@@ -30,8 +30,13 @@ from app.schemas.competition import (
     StagePerformerSetReq,
     StageOrderUpdateReq,
     SubmissionStatus,
+    SubmissionPublishReq,
+    SubmissionStatusUpdateReq,
+    FinalizeByVotesReq,
     parse_age_limit,
 )
+from app.core.cache import FastCache
+from app.services.ranking_service import RankingService
 from app.schemas.attendance import (
     AttendanceStatus,
     AttendanceUpdateReq,
@@ -253,6 +258,216 @@ def normalize_competition_categories(comp_dict: dict, default_fee: Optional[floa
 
     return comp_dict
 
+
+def _build_comp_match(comp_id: str, comp: Optional[dict] = None) -> List[Any]:
+    """Builds list of competition_id variants (str & ObjectId) for reliable Mongo matching."""
+    matches: List[Any] = [str(comp_id)]
+    if ObjectId.is_valid(str(comp_id)):
+        matches.append(ObjectId(str(comp_id)))
+    if comp:
+        if comp.get("_id"):
+            matches.append(comp["_id"])
+            matches.append(str(comp["_id"]))
+        if comp.get("id"):
+            matches.append(comp["id"])
+            matches.append(str(comp["id"]))
+    return list({(type(x).__name__, str(x)): x for x in matches}.values())
+
+
+def _extract_submission_media(sub: Optional[dict]) -> tuple[List[str], str]:
+    """Extracts ordered media/image URLs and primary URL from a submission document."""
+    if not sub or not isinstance(sub, dict):
+        return [], ""
+    urls: List[str] = []
+    if isinstance(sub.get("image_urls"), list):
+        for u in sub["image_urls"]:
+            if isinstance(u, str) and u.strip() and u.strip() not in urls:
+                urls.append(u.strip())
+    files = sub.get("files")
+    if isinstance(files, dict):
+        for val in files.values():
+            if isinstance(val, str) and val.strip() and val.strip() not in urls:
+                urls.append(val.strip())
+    elif isinstance(files, list):
+        for val in files:
+            if isinstance(val, str) and val.strip() and val.strip() not in urls:
+                urls.append(val.strip())
+    elif isinstance(files, str) and files.strip() and files.strip() not in urls:
+        urls.append(files.strip())
+
+    for k in ("primary_image_url", "artwork_url", "image_url"):
+        v = sub.get(k)
+        if isinstance(v, str) and v.strip() and v.strip() not in urls:
+            urls.insert(0, v.strip())
+
+    primary = urls[0] if urls else ""
+    return urls, primary
+
+
+async def _compute_competition_ranking(
+    comp_id: str,
+    comp: dict,
+    locked_only: bool = False,
+    require_submissions: bool = True,
+) -> tuple[List[Dict[str, Any]], Dict[str, List[Dict[str, Any]]], str]:
+    """
+    Computes authoritative competition rankings supporting:
+    - Vote-only mode (judge_scoring_enabled=False, audience_voting_enabled=True)
+    - Judge-only mode
+    - Combined weighted mode
+    """
+    comp_match = _build_comp_match(comp_id, comp)
+    submissions = await competition_submission_collection.find({
+        "competition_id": {"$in": comp_match},
+        "status": {"$in": ["APPROVED", "SUBMITTED", "COMPLETED"]}
+    }).to_list(length=5000)
+
+    registrations = await competition_registration_collection.find({
+        "competition_id": {"$in": comp_match},
+        "status": "CONFIRMED"
+    }).to_list(length=5000)
+
+    participants_map: Dict[str, Dict[str, Any]] = {}
+    for sub in submissions:
+        em = (sub.get("user_email") or "").strip().lower()
+        if not em:
+            continue
+        urls, primary = _extract_submission_media(sub)
+        participants_map[em] = {
+            "user_email": em,
+            "submission_id": str(sub["_id"]),
+            "sub_name": sub.get("user_name") or sub.get("name"),
+            "category": sub.get("category"),
+            "files": sub.get("files", {}),
+            "image_urls": urls,
+            "primary_image_url": primary,
+            "artwork_url": primary,
+            "title": sub.get("title"),
+        }
+
+    if not require_submissions or not participants_map:
+        for reg in registrations:
+            em = (reg.get("user_email") or reg.get("email") or "").strip().lower()
+            if not em:
+                continue
+            if em in participants_map:
+                if reg.get("category") and not participants_map[em].get("category"):
+                    participants_map[em]["category"] = reg.get("category")
+                participants_map[em]["registration_id"] = str(reg["_id"])
+                participants_map[em]["registration_reference"] = reg.get("registration_reference")
+            else:
+                participants_map[em] = {
+                    "user_email": em,
+                    "submission_id": str(reg.get("submission_id") or ""),
+                    "sub_name": reg.get("user_name") or reg.get("name") or reg.get("participant_name"),
+                    "category": reg.get("category"),
+                    "registration_id": str(reg["_id"]),
+                    "registration_reference": reg.get("registration_reference"),
+                    "files": {},
+                    "image_urls": [],
+                    "primary_image_url": "",
+                    "artwork_url": "",
+                }
+    else:
+        for reg in registrations:
+            em = (reg.get("user_email") or reg.get("email") or "").strip().lower()
+            if em in participants_map:
+                if reg.get("category"):
+                    participants_map[em]["category"] = reg.get("category")
+                participants_map[em]["registration_id"] = str(reg["_id"])
+                participants_map[em]["registration_reference"] = reg.get("registration_reference")
+
+    emails = list(participants_map.keys())
+    users_map: Dict[str, dict] = {}
+    if emails:
+        usrs = await user_collection.find({"email": {"$in": emails}}).to_list(length=len(emails) * 2)
+        users_map = {(u.get("email") or "").strip().lower(): u for u in usrs}
+
+    max_judge_score = sum(crit.get("max_score", 0) for crit in comp.get("judging_criteria", []))
+    participants_data: List[Dict[str, Any]] = []
+    max_audience_votes = 0
+
+    for em, p_info in participants_map.items():
+        sub_id = p_info.get("submission_id") or ""
+        vote_match: List[Dict[str, Any]] = [{"participant_id": em}]
+        if sub_id:
+            vote_match.append({"participant_id": sub_id})
+            vote_match.append({"submission_id": sub_id})
+
+        agg_res = await audience_vote_collection.aggregate([
+            {"$match": {"competition_id": {"$in": comp_match}, "$or": vote_match}},
+            {"$group": {"_id": None, "total": {"$sum": {"$ifNull": ["$voting_power", 1]}}}}
+        ]).to_list(1)
+        votes = int(agg_res[0]["total"]) if agg_res else 0
+        if votes > max_audience_votes:
+            max_audience_votes = votes
+
+        score_match: List[Dict[str, Any]] = [{"participant_id": em}, {"user_email": em}]
+        if sub_id:
+            score_match.append({"submission_id": sub_id})
+        score_query: Dict[str, Any] = {"competition_id": {"$in": comp_match}, "$or": score_match}
+        if locked_only:
+            score_query["is_locked"] = True
+        scores = await judge_score_collection.find(score_query).to_list(length=100)
+        total_judge = 0.0
+        if scores:
+            score_sums = []
+            for s in scores:
+                if s.get("total_score") is not None:
+                    score_sums.append(float(s["total_score"]))
+                elif isinstance(s.get("scores"), dict):
+                    score_sums.append(float(sum(s["scores"].values())))
+            if score_sums:
+                total_judge = sum(score_sums) / len(score_sums)
+
+        usr = users_map.get(em, {})
+        display_name = str(
+            usr.get("full_name")
+            or usr.get("name")
+            or p_info.get("sub_name")
+            or (em.split("@")[0].replace(".", " ").title() if "@" in em else em)
+        )
+        avatar = str(usr.get("profile_photo") or usr.get("avatar") or "")
+        is_v = bool(
+            usr.get("is_verified")
+            or usr.get("is_id_verified")
+            or usr.get("is_govt_id_verified")
+            or usr.get("verified_badge")
+            or usr.get("verified_tick")
+            or usr.get("kyc_status") == "VERIFIED"
+        )
+        cat = str(p_info.get("category") or comp.get("category") or "General")
+
+        participants_data.append({
+            "participant_id": em,
+            "email": em,
+            "user_email": em,
+            "name": display_name,
+            "profile_photo": avatar,
+            "avatar": avatar,
+            "category": cat,
+            "submission_id": sub_id or None,
+            "registration_id": p_info.get("registration_id"),
+            "registration_reference": p_info.get("registration_reference"),
+            "artwork_url": p_info.get("artwork_url", ""),
+            "primary_image_url": p_info.get("primary_image_url", ""),
+            "image_urls": p_info.get("image_urls", []),
+            "files": p_info.get("files", {}),
+            "title": p_info.get("title"),
+            "audience_votes": votes,
+            "judge_score": total_judge,
+            "is_verified": is_v,
+            "verified_badge": is_v,
+            "verified_tick": is_v,
+        })
+
+    final_lb = RankingService.calculate_leaderboard(participants_data, max_audience_votes, max_judge_score, comp)
+    cat_lbs = RankingService.calculate_category_leaderboards(final_lb)
+    mode = final_lb[0]["ranking_mode"] if final_lb else (
+        "AUDIENCE_VOTING_ONLY" if comp.get("audience_voting_enabled") and not comp.get("judge_scoring_enabled") else "UNKNOWN"
+    )
+    return final_lb, cat_lbs, mode
+
 router = APIRouter()
 
 @router.post("/")
@@ -289,6 +504,18 @@ async def create_competition(req: CompetitionCreateReq, admin: dict = Depends(ge
         
     comp_dict["voting_status"] = "OPEN" if comp_dict.get("audience_voting_enabled") else "CLOSED"
     comp_dict["judging_status"] = "OPEN" if comp_dict.get("judge_scoring_enabled") else "CLOSED"
+    if comp_dict.get("audience_voting_enabled") and not comp_dict.get("judge_scoring_enabled"):
+        if not comp_dict.get("audience_vote_weight"):
+            comp_dict["audience_vote_weight"] = 100.0
+        comp_dict["judge_score_weight"] = 0.0
+    pub_sub_flag = bool(
+        comp_dict.get("submissions_published")
+        or comp_dict.get("gallery_published")
+        or comp_dict.get("public_voting_gallery_enabled")
+    )
+    comp_dict["submissions_published"] = pub_sub_flag
+    comp_dict["gallery_published"] = pub_sub_flag
+    comp_dict["public_voting_gallery_enabled"] = pub_sub_flag
     comp_dict["result_status"] = "PENDING"
     comp_dict["registration_status"] = comp_dict.get("registration_status") or "OPEN"
     comp_dict["is_registration_open"] = True if comp_dict.get("is_registration_open") is not False else False
@@ -370,6 +597,18 @@ async def create_competition_with_media(
 
     comp_dict["voting_status"] = "OPEN" if comp_dict.get("audience_voting_enabled") else "CLOSED"
     comp_dict["judging_status"] = "OPEN" if comp_dict.get("judge_scoring_enabled") else "CLOSED"
+    if comp_dict.get("audience_voting_enabled") and not comp_dict.get("judge_scoring_enabled"):
+        if not comp_dict.get("audience_vote_weight"):
+            comp_dict["audience_vote_weight"] = 100.0
+        comp_dict["judge_score_weight"] = 0.0
+    pub_sub_flag = bool(
+        comp_dict.get("submissions_published")
+        or comp_dict.get("gallery_published")
+        or comp_dict.get("public_voting_gallery_enabled")
+    )
+    comp_dict["submissions_published"] = pub_sub_flag
+    comp_dict["gallery_published"] = pub_sub_flag
+    comp_dict["public_voting_gallery_enabled"] = pub_sub_flag
     comp_dict["result_status"] = "PENDING"
     comp_dict["registration_status"] = comp_dict.get("registration_status") or "OPEN"
     comp_dict["is_registration_open"] = True if comp_dict.get("is_registration_open") is not False else False
@@ -751,33 +990,54 @@ async def delete_competition(comp_id: str, admin: dict = Depends(get_current_adm
 
 @router.post("/{comp_id}/recalculate-rankings")
 async def recalculate_rankings(comp_id: str, admin: dict = Depends(get_current_admin)):
-    """Aggregates scores and updates the leaderboard."""
+    """Aggregates judge scores and/or audience votes and updates the leaderboard."""
     comp = await competition_collection.find_one({"_id": ObjectId(comp_id)})
     if not comp:
         raise HTTPException(status_code=404, detail="Competition not found")
-        
-    # Group by submission_id
+
+    comp_match = _build_comp_match(comp_id, comp)
+    # Group judge scores by submission_id
     pipeline = [
-        {"$match": {"competition_id": comp_id}},
+        {"$match": {"competition_id": {"$in": comp_match}}},
         {"$group": {
             "_id": "$submission_id",
             "total_judge_score": {"$sum": "$total_score"},
             "judge_count": {"$sum": 1}
         }}
     ]
-    
     score_agg = await judge_score_collection.aggregate(pipeline).to_list(length=1000)
-    
-    # Clean previous leaderboard
-    await leaderboard_result_collection.delete_many({"competition_id": comp_id})
-    
+
+    # Vote-only or hybrid competition: use RankingService across submissions + votes (+ judge scores)
+    if comp.get("audience_voting_enabled") or not score_agg:
+        final_lb, cat_lbs, mode = await _compute_competition_ranking(comp_id, comp, locked_only=False)
+        if final_lb:
+            await leaderboard_result_collection.delete_many({"competition_id": {"$in": comp_match}})
+            docs_to_save = []
+            for item in final_lb:
+                d = dict(item)
+                d["competition_id"] = str(comp_id)
+                docs_to_save.append(d)
+            await leaderboard_result_collection.insert_many(docs_to_save)
+            FastCache.delete(f"pub_lb_{comp_id}")
+            return {
+                "message": "Rankings recalculated successfully",
+                "ranking_mode": mode,
+                "total_ranked": len(docs_to_save),
+                "category_leaderboards": cat_lbs,
+            }
+        if not score_agg:
+            return {"message": "No scores or votes to calculate."}
+
+    # Clean previous leaderboard (judge-only path preserved)
+    await leaderboard_result_collection.delete_many({"competition_id": {"$in": comp_match}})
+
     docs = []
     for s in score_agg:
         sub = await competition_submission_collection.find_one({"_id": ObjectId(s["_id"]) if ObjectId.is_valid(s["_id"]) else s["_id"]})
         user_email = sub.get("user_email") if sub else ""
         reg = await competition_registration_collection.find_one({"competition_id": comp_id, "user_email": user_email}) if user_email else None
         cat = (reg.get("category") if reg else None) or (sub.get("category") if sub else None) or comp.get("category") or "General"
-        
+
         docs.append({
             "competition_id": comp_id,
             "submission_id": s["_id"],
@@ -788,10 +1048,10 @@ async def recalculate_rankings(comp_id: str, admin: dict = Depends(get_current_a
             "rank": 0,
             "category_rank": 0,
         })
-        
+
     if not docs:
         return {"message": "No scores to calculate."}
-        
+
     # Sort and rank overall
     docs.sort(key=lambda x: x["total_score"], reverse=True)
     current_rank = 1
@@ -816,8 +1076,9 @@ async def recalculate_rankings(comp_id: str, admin: dict = Depends(get_current_a
             else:
                 cd["category_rank"] = c_rank
             c_rank += 1
-            
+
     await leaderboard_result_collection.insert_many(docs)
+    FastCache.delete(f"pub_lb_{comp_id}")
     return {"message": "Rankings recalculated successfully", "total_ranked": len(docs)}
 
 @router.post("/{comp_id}/judging/lock")
@@ -836,88 +1097,110 @@ async def lock_scores(comp_id: str, admin: dict = Depends(get_current_admin)):
 @router.post("/{comp_id}/results/approve")
 async def approve_results(comp_id: str, admin: dict = Depends(get_current_admin)):
     """
-    Recalculates the leaderboard from locked scores, generates leaderboard entries,
-    and approves the official result snapshot.
+    Recalculates the leaderboard from locked judge scores and/or audience votes,
+    generates leaderboard entries, and approves the official result snapshot.
+    Supports both judge-scored competitions and vote-only competitions (judging OFF).
     """
     comp = await competition_collection.find_one({"_id": ObjectId(comp_id)})
     if not comp:
         raise HTTPException(status_code=404, detail="Competition not found")
-        
+
+    comp_match = _build_comp_match(comp_id, comp)
     pipeline = [
-        {"$match": {"competition_id": comp_id, "is_locked": True}},
+        {"$match": {"competition_id": {"$in": comp_match}, "is_locked": True}},
         {"$group": {
             "_id": "$submission_id",
             "total_judge_score": {"$sum": "$total_score"},
             "judge_count": {"$sum": 1}
         }}
     ]
-    
+
     score_agg = await judge_score_collection.aggregate(pipeline).to_list(length=1000)
-    await leaderboard_result_collection.delete_many({"competition_id": comp_id})
-    
-    docs = []
-    for s in score_agg:
-        sub = await competition_submission_collection.find_one({"_id": ObjectId(s["_id"]) if ObjectId.is_valid(s["_id"]) else s["_id"]})
-        user_email = sub.get("user_email") if sub else ""
-        user_info = await user_collection.find_one({"email": user_email}) if user_email else None
-        p_name = (user_info.get("full_name") or user_info.get("name") or sub.get("name") or user_email.split("@")[0].title()) if user_email else "Contestant"
-        reg = await competition_registration_collection.find_one({"competition_id": comp_id, "user_email": user_email}) if user_email else None
-        cat = (reg.get("category") if reg else None) or (sub.get("category") if sub else None) or comp.get("category") or "General"
-        
-        docs.append({
-            "competition_id": comp_id,
-            "submission_id": s["_id"],
-            "participant_id": user_email,
-            "email": user_email,
-            "name": p_name,
-            "category": cat,
-            "total_score": s["total_judge_score"],
-            "final_score": s["total_judge_score"],
-            "rank": 0,
-            "category_rank": 0,
-            "status": "APPROVED"
-        })
-        
-    category_leaderboards = {}
-    if docs:
-        docs.sort(key=lambda x: x["total_score"], reverse=True)
-        current_rank = 1
-        for i, doc in enumerate(docs):
-            if i > 0 and docs[i]["total_score"] == docs[i-1]["total_score"]:
-                doc["rank"] = docs[i-1]["rank"]
-            else:
-                doc["rank"] = current_rank
-            current_rank += 1
+    await leaderboard_result_collection.delete_many({"competition_id": {"$in": comp_match}})
 
-        # Calculate category-wise leaderboards
-        cat_groups = {}
-        for d in docs:
-            c_k = d.get("category") or "General"
-            cat_groups.setdefault(c_k, []).append(d)
-        for c_k, c_docs in cat_groups.items():
-            c_docs.sort(key=lambda x: x["total_score"], reverse=True)
-            c_rank = 1
-            for i, cd in enumerate(c_docs):
-                if i > 0 and cd["total_score"] == c_docs[i-1]["total_score"]:
-                    cd["category_rank"] = c_docs[i-1]["category_rank"]
-                else:
-                    cd["category_rank"] = c_rank
-                c_rank += 1
-            category_leaderboards[c_k] = [
-                {**x, "rank": x["category_rank"]} for x in c_docs
-            ]
-
-        await leaderboard_result_collection.insert_many(docs)
-
-    # Approve snapshot if exists
     from app.core.database import db
     result_snapshots = db["result_snapshots"]
-    snapshot = await result_snapshots.find_one({"competition_id": comp_id, "is_published": False})
-    if snapshot:
+    existing_snapshot = await result_snapshots.find_one({"competition_id": comp_id, "is_published": False})
+
+    docs: List[Dict[str, Any]] = []
+    category_leaderboards: Dict[str, List[Dict[str, Any]]] = {}
+    ranking_mode = "JUDGES_SCORE_ONLY"
+
+    # Vote-only mode (judging OFF) OR no locked judge scores when audience voting is enabled
+    if (not comp.get("judge_scoring_enabled") and comp.get("audience_voting_enabled")) or (not score_agg and comp.get("audience_voting_enabled")):
+        if existing_snapshot and existing_snapshot.get("leaderboard"):
+            docs = [dict(x) for x in existing_snapshot["leaderboard"]]
+            category_leaderboards = existing_snapshot.get("category_leaderboards") or RankingService.calculate_category_leaderboards(docs)
+            ranking_mode = existing_snapshot.get("ranking_mode", "AUDIENCE_VOTING_ONLY")
+        else:
+            docs, category_leaderboards, ranking_mode = await _compute_competition_ranking(comp_id, comp, locked_only=False)
+        for d in docs:
+            d["competition_id"] = str(comp_id)
+            d["status"] = "APPROVED"
+        if docs:
+            await leaderboard_result_collection.insert_many([dict(x) for x in docs])
+    else:
+        for s in score_agg:
+            sub = await competition_submission_collection.find_one({"_id": ObjectId(s["_id"]) if ObjectId.is_valid(s["_id"]) else s["_id"]})
+            user_email = sub.get("user_email") if sub else ""
+            user_info = await user_collection.find_one({"email": user_email}) if user_email else None
+            p_name = (user_info.get("full_name") or user_info.get("name") or sub.get("name") or user_email.split("@")[0].title()) if user_email else "Contestant"
+            reg = await competition_registration_collection.find_one({"competition_id": comp_id, "user_email": user_email}) if user_email else None
+            cat = (reg.get("category") if reg else None) or (sub.get("category") if sub else None) or comp.get("category") or "General"
+            _, art_url = _extract_submission_media(sub)
+
+            docs.append({
+                "competition_id": comp_id,
+                "submission_id": s["_id"],
+                "participant_id": user_email,
+                "email": user_email,
+                "name": p_name,
+                "category": cat,
+                "artwork_url": art_url,
+                "total_score": s["total_judge_score"],
+                "final_score": s["total_judge_score"],
+                "rank": 0,
+                "category_rank": 0,
+                "status": "APPROVED"
+            })
+
+        if docs:
+            docs.sort(key=lambda x: x["total_score"], reverse=True)
+            current_rank = 1
+            for i, doc in enumerate(docs):
+                if i > 0 and docs[i]["total_score"] == docs[i-1]["total_score"]:
+                    doc["rank"] = docs[i-1]["rank"]
+                else:
+                    doc["rank"] = current_rank
+                current_rank += 1
+
+            # Calculate category-wise leaderboards
+            cat_groups = {}
+            for d in docs:
+                c_k = d.get("category") or "General"
+                cat_groups.setdefault(c_k, []).append(d)
+            for c_k, c_docs in cat_groups.items():
+                c_docs.sort(key=lambda x: x["total_score"], reverse=True)
+                c_rank = 1
+                for i, cd in enumerate(c_docs):
+                    if i > 0 and cd["total_score"] == c_docs[i-1]["total_score"]:
+                        cd["category_rank"] = c_docs[i-1]["category_rank"]
+                    else:
+                        cd["category_rank"] = c_rank
+                    c_rank += 1
+                category_leaderboards[c_k] = [
+                    {**x, "rank": x["category_rank"]} for x in c_docs
+                ]
+
+            await leaderboard_result_collection.insert_many(docs)
+
+    # Approve snapshot if exists
+    if existing_snapshot:
         await result_snapshots.update_one(
-            {"_id": snapshot["_id"]},
+            {"_id": existing_snapshot["_id"]},
             {"$set": {
                 "is_approved": True,
+                "ranking_mode": ranking_mode,
                 "approved_by": admin.get("email"),
                 "approved_at": datetime.now(timezone.utc),
                 "leaderboard": docs,
@@ -930,18 +1213,26 @@ async def approve_results(comp_id: str, admin: dict = Depends(get_current_admin)
             "competition_id": comp_id,
             "is_approved": True,
             "is_published": False,
+            "ranking_mode": ranking_mode,
             "approved_by": admin.get("email"),
             "approved_at": datetime.now(timezone.utc),
             "leaderboard": docs,
             "category_leaderboards": category_leaderboards,
             "categories": list(category_leaderboards.keys())
         })
-    
+
     await competition_collection.update_one(
         {"_id": ObjectId(comp_id)},
         {"$set": {"result_status": "APPROVED", "results_approved_at": datetime.now(timezone.utc)}}
     )
-    return {"message": "Results approved and Leaderboard generated successfully.", "total_ranked": len(docs), "category_leaderboards": category_leaderboards}
+    FastCache.delete(f"pub_lb_{comp_id}")
+    return {
+        "message": "Results approved and Leaderboard generated successfully.",
+        "ranking_mode": ranking_mode,
+        "total_ranked": len(docs),
+        "leaderboard": docs,
+        "category_leaderboards": category_leaderboards,
+    }
 
 @router.post("/{comp_id}/results/publish")
 async def publish_results(comp_id: str, admin: dict = Depends(get_current_admin)):
@@ -1463,70 +1754,30 @@ async def close_judge_scoring(comp_id: str, admin: dict = Depends(get_current_ad
 
 @router.post("/{comp_id}/finalization/start")
 async def start_finalization(comp_id: str, admin: dict = Depends(get_current_admin)):
-    """Validates if phases are closed, generates the immutable final ranking snapshot."""
-    from app.services.ranking_service import RankingService
+    """Validates if enabled phases are closed, generates the immutable final ranking snapshot."""
     comp = await competition_collection.find_one({"_id": ObjectId(comp_id)})
     if not comp: raise HTTPException(status_code=404, detail="Competition not found")
-    
+
     if comp.get("audience_voting_enabled") and comp.get("voting_status", "OPEN") != "CLOSED":
         raise HTTPException(status_code=400, detail="Audience voting must be closed first.")
     if comp.get("judge_scoring_enabled") and comp.get("judging_status", "OPEN") != "CLOSED":
         raise HTTPException(status_code=400, detail="Judge scoring must be closed first.")
-        
-    # Get all submissions
-    submissions = await competition_submission_collection.find({"competition_id": comp_id, "status": {"$in": ["APPROVED", "SUBMITTED"]}}).to_list(length=5000)
-    
-    # Get max possible judge score
-    max_judge_score = sum(crit.get("max_score", 0) for crit in comp.get("judging_criteria", []))
-    
-    participants_data = []
-    max_audience_votes = 0
-    for sub in submissions:
-        user_email = sub["user_email"]
-        sub_id = str(sub.get("_id", ""))
-        vote_match = [{"participant_id": user_email}]
-        if sub_id:
-            vote_match.append({"participant_id": sub_id})
-            vote_match.append({"submission_id": sub_id})
-        # Sum voting power
-        pipeline = [
-            {"$match": {"competition_id": {"$in": [comp_id, str(comp_id)]}, "$or": vote_match}},
-            {"$group": {"_id": None, "total": {"$sum": "$voting_power"}}}
-        ]
-        agg_res = await audience_vote_collection.aggregate(pipeline).to_list(1)
-        votes = agg_res[0]["total"] if agg_res else 0
-        
-        if votes > max_audience_votes: max_audience_votes = votes
-        
-        # Calculate avg judge score for this user
-        scores = await judge_score_collection.find({"competition_id": comp_id, "participant_id": user_email}).to_list(length=100)
-        total_judge = 0
-        if scores:
-            for s in scores:
-                total_judge += sum(s.get("scores", {}).values())
-            total_judge = total_judge / len(scores)
-            
-        reg = await competition_registration_collection.find_one({"competition_id": comp_id, "user_email": user_email})
-        cat = (reg.get("category") if reg else None) or sub.get("category") or comp.get("category") or "General"
 
-        participants_data.append({
-            "participant_id": user_email,
-            "category": cat,
-            "audience_votes": votes,
-            "judge_score": total_judge
-        })
-        
-    final_leaderboard = RankingService.calculate_leaderboard(participants_data, max_audience_votes, max_judge_score, comp)
-    category_leaderboards = RankingService.calculate_category_leaderboards(final_leaderboard)
-    
+    final_leaderboard, category_leaderboards, ranking_mode = await _compute_competition_ranking(
+        comp_id=comp_id,
+        comp=comp,
+        locked_only=False,
+        require_submissions=True,
+    )
+
     # Store Snapshot
     from app.core.database import db
     result_snapshots_collection = db["result_snapshots"]
-    
+
     snapshot_doc = {
         "competition_id": comp_id,
         "calculated_at": datetime.now(timezone.utc),
-        "ranking_mode": final_leaderboard[0]["ranking_mode"] if final_leaderboard else "UNKNOWN",
+        "ranking_mode": ranking_mode,
         "leaderboard": final_leaderboard,
         "category_leaderboards": category_leaderboards,
         "categories": list(category_leaderboards.keys()),
@@ -1535,14 +1786,19 @@ async def start_finalization(comp_id: str, admin: dict = Depends(get_current_adm
         "approved_by": None,
         "published_by": None
     }
-    
+
     # Delete existing unapproved snapshot if exists
     await result_snapshots_collection.delete_many({"competition_id": comp_id, "is_approved": False})
     res = await result_snapshots_collection.insert_one(snapshot_doc)
-    
+
     await competition_collection.update_one({"_id": ObjectId(comp_id)}, {"$set": {"result_status": "PENDING"}})
-    
-    return {"message": "Finalization complete. Snapshot generated for review.", "snapshot_id": str(res.inserted_id)}
+
+    return {
+        "message": "Finalization complete. Snapshot generated for review.",
+        "snapshot_id": str(res.inserted_id),
+        "ranking_mode": ranking_mode,
+        "total_ranked": len(final_leaderboard),
+    }
 
 
 @router.get("/{comp_id}/overview")
@@ -1550,13 +1806,15 @@ async def competition_dashboard_overview(comp_id: str, admin: dict = Depends(get
     """Admin Dashboard overview for competition."""
     comp = await competition_collection.find_one({"_id": ObjectId(comp_id)})
     if not comp: raise HTTPException(status_code=404, detail="Competition not found")
-    
-    total_participants = await competition_submission_collection.count_documents({"competition_id": comp_id, "status": {"$in": ["APPROVED", "SUBMITTED"]}})
-    total_votes = await audience_vote_collection.count_documents({"competition_id": comp_id})
-    total_scores = await judge_score_collection.count_documents({"competition_id": comp_id})
-    
+
+    comp_match = _build_comp_match(comp_id, comp)
+    total_participants = await competition_submission_collection.count_documents({"competition_id": {"$in": comp_match}, "status": {"$in": ["APPROVED", "SUBMITTED"]}})
+    published_subs = await competition_submission_collection.count_documents({"competition_id": {"$in": comp_match}, "is_published_for_voting": True})
+    total_votes = await audience_vote_collection.count_documents({"competition_id": {"$in": comp_match}})
+    total_scores = await judge_score_collection.count_documents({"competition_id": {"$in": comp_match}})
+
     reg_lifecycle = evaluate_competition_registration_status(comp)
-    total_confirmed_regs = await competition_registration_collection.count_documents({"competition_id": comp_id, "status": "CONFIRMED"})
+    total_confirmed_regs = await competition_registration_collection.count_documents({"competition_id": {"$in": comp_match}, "status": "CONFIRMED"})
 
     return {
         "competition_id": comp_id,
@@ -1570,6 +1828,7 @@ async def competition_dashboard_overview(comp_id: str, admin: dict = Depends(get
             "is_registration_open": reg_lifecycle["is_registration_open"],
             "can_register": reg_lifecycle["can_register"],
             "registration_deadline": reg_lifecycle["registration_deadline"],
+            "submissions_published": bool(comp.get("submissions_published", False)),
             "voting_status": comp.get("voting_status"),
             "judging_status": comp.get("judging_status"),
             "result_status": comp.get("result_status"),
@@ -1577,6 +1836,8 @@ async def competition_dashboard_overview(comp_id: str, admin: dict = Depends(get
         "metrics": {
             "total_registered": total_confirmed_regs,
             "total_participants": total_participants,
+            "total_submissions": total_participants,
+            "published_submissions_count": published_subs,
             "total_audience_votes": total_votes,
             "total_judge_scores": total_scores,
         },
@@ -1781,22 +2042,25 @@ async def list_competition_participants(
     submissions_map = {}
     if emails:
         from app.services.competition_stage_service import CompetitionStageService
+        email_variants = list({e for em in emails for e in (em, em.lower()) if e})
         raw_sub_docs_by_email: Dict[str, dict] = {}
         subs = await competition_submission_collection.find({
             "competition_id": {"$in": comp_match},
-            "user_email": {"$in": emails}
-        }).to_list(length=len(emails) * 3)
+            "user_email": {"$in": email_variants}
+        }).to_list(length=len(email_variants) * 3)
         for s in subs:
             u_em = (s.get("user_email") or "").strip()
             if not u_em:
                 continue
-            raw_sub_docs_by_email[u_em] = CompetitionStageService._merge_best_submission(
-                raw_sub_docs_by_email.get(u_em), s
+            key_em = u_em.lower()
+            raw_sub_docs_by_email[key_em] = CompetitionStageService._merge_best_submission(
+                raw_sub_docs_by_email.get(key_em), s
             )
-        for u_em, s in raw_sub_docs_by_email.items():
+        for key_em, s in raw_sub_docs_by_email.items():
             s_id = str(s.get("_id"))
             media_meta = CompetitionStageService._extract_submission_media(s)
-            submissions_map[u_em] = {
+            s_urls, s_primary = _extract_submission_media(s)
+            sub_payload = {
                 "submission_id": s_id,
                 "status": s.get("status", "SUBMITTED"),
                 "submitted_at": s.get("submitted_at"),
@@ -1804,7 +2068,17 @@ async def list_competition_participants(
                 "files": media_meta["files"] or s.get("files", {}),
                 "audio_url": media_meta["audio_url"],
                 "submission_url": media_meta["submission_url"],
+                "image_urls": s_urls,
+                "primary_image_url": s_primary,
+                "artwork_url": s_primary,
+                "title": s.get("title"),
+                "description": s.get("description"),
+                "is_published_for_voting": bool(s.get("is_published_for_voting", False)),
             }
+            raw_s_em = (s.get("user_email") or "").strip()
+            if raw_s_em:
+                submissions_map[raw_s_em] = sub_payload
+                submissions_map[raw_s_em.lower()] = sub_payload
 
     all_regs = await competition_registration_collection.find({"competition_id": {"$in": comp_match}}).to_list(length=5000)
     if not all_regs:
@@ -1816,7 +2090,7 @@ async def list_competition_participants(
         }).to_list(length=5000)
     confirmed_count = sum(1 for r in all_regs if r.get("status") == "CONFIRMED" or r.get("payment_status") in ("PAID", "NOT_REQUIRED"))
     pending_count = sum(1 for r in all_regs if r.get("status") == "PENDING" and r.get("payment_status") != "PAID")
-    total_submissions = await competition_submission_collection.count_documents({"competition_id": str(comp_id)})
+    total_submissions = await competition_submission_collection.count_documents({"competition_id": {"$in": comp_match}})
 
     online_total = 0
     online_paid = 0
@@ -1964,7 +2238,10 @@ async def list_competition_participants(
             "division": p_category,
             "registered_at": r.get("registered_at"),
             "rules_accepted": bool(r.get("rules_accepted", True)),
+            "has_submitted": bool(sub),
             "submission": sub,
+            "artwork_url": sub.get("artwork_url", "") if sub else "",
+            "primary_image_url": sub.get("primary_image_url", "") if sub else "",
             "stage_status": str(reg_stage_status),
             "is_current_performer": is_on_stage,
             "stage_order": int(r.get("stage_order", 0) or 0),
@@ -1995,6 +2272,7 @@ async def list_competition_participants(
         "confirmed_count": confirmed_count,
         "pending_payment_count": pending_count,
         "submissions_count": total_submissions,
+        "submissions_published": bool(comp.get("submissions_published", False)),
         "total_fees_collected": total_fees,
         "online_total": online_total,
         "online_paid": online_paid,
@@ -2010,6 +2288,607 @@ async def list_competition_participants(
         "limit": limit,
         "live_stage": live_stage,
         "participants": participants_res
+    }
+
+
+# ══════════════════════════════════════════════
+# ADMIN SUBMISSION GALLERY, PUBLISHING & VOTE-BASED WINNERS
+# ══════════════════════════════════════════════
+
+@router.get("/{comp_id}/submissions")
+async def list_competition_submissions_admin(
+    comp_id: str,
+    category: Optional[str] = Query(None),
+    status: Optional[str] = Query(None, description="Filter by status: SUBMITTED, APPROVED, REJECTED"),
+    published_only: Optional[bool] = Query(None, description="Filter by public voting visibility"),
+    search: Optional[str] = Query(None),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=500),
+    admin: dict = Depends(get_current_admin),
+):
+    """
+    Admin inspects how many candidates participated and views all uploaded artwork/entry pictures
+    along with participant metadata, live vote counts, and publish status.
+    """
+    c_oid = safe_object_id(comp_id)
+    comp = await competition_collection.find_one({"_id": c_oid}) if c_oid else None
+    if not comp:
+        comp = await competition_collection.find_one({"$or": [{"_id": str(comp_id)}, {"id": str(comp_id)}]})
+    if not comp:
+        raise HTTPException(status_code=404, detail="Competition not found")
+
+    comp_match = _build_comp_match(comp_id, comp)
+    sub_query: Dict[str, Any] = {"competition_id": {"$in": comp_match}}
+
+    if category and category.strip() and category.strip().upper() != "ALL":
+        sub_query["category"] = {"$regex": f"^{re.escape(category.strip())}$", "$options": "i"}
+    if status and status.strip() and status.strip().upper() != "ALL":
+        sub_query["status"] = status.strip().upper()
+    if published_only is True:
+        sub_query["is_published_for_voting"] = True
+    elif published_only is False:
+        sub_query["is_published_for_voting"] = {"$ne": True}
+
+    all_subs = await competition_submission_collection.find(sub_query).sort("submitted_at", -1).to_list(length=5000)
+
+    # Registration & user stats
+    all_regs = await competition_registration_collection.find({"competition_id": {"$in": comp_match}}).to_list(length=5000)
+    confirmed_regs = [
+        r for r in all_regs
+        if r.get("status") == "CONFIRMED" or r.get("payment_status") in ("PAID", "NOT_REQUIRED")
+    ]
+    reg_by_email = {(r.get("user_email") or r.get("email") or "").strip().lower(): r for r in all_regs if (r.get("user_email") or r.get("email"))}
+
+    emails = list({(s.get("user_email") or "").strip().lower() for s in all_subs if s.get("user_email")})
+    users_map: Dict[str, dict] = {}
+    if emails:
+        usrs = await user_collection.find({"email": {"$in": emails}}).to_list(length=len(emails) * 2)
+        users_map = {(u.get("email") or "").strip().lower(): u for u in usrs}
+
+    # Aggregate votes once for the whole competition
+    all_votes = await audience_vote_collection.find({"competition_id": {"$in": comp_match}}).to_list(length=20000)
+    sub_id_to_email = {str(s["_id"]): (s.get("user_email") or "").strip().lower() for s in all_subs}
+    vote_power_by_email: Dict[str, int] = {}
+    vote_count_by_email: Dict[str, int] = {}
+    for v in all_votes:
+        raw_pid = str(v.get("participant_id") or "").strip()
+        raw_sid = str(v.get("submission_id") or "").strip()
+        target_em = (sub_id_to_email.get(raw_sid) or sub_id_to_email.get(raw_pid) or raw_pid).strip().lower()
+        if target_em:
+            vote_power_by_email[target_em] = vote_power_by_email.get(target_em, 0) + int(v.get("voting_power") or 1)
+            vote_count_by_email[target_em] = vote_count_by_email.get(target_em, 0) + 1
+
+    enriched_subs: List[Dict[str, Any]] = []
+    search_clean = search.strip().lower() if search and search.strip() else None
+
+    for s in all_subs:
+        s_id = str(s["_id"])
+        em = (s.get("user_email") or "").strip().lower()
+        usr = users_map.get(em, {})
+        reg = reg_by_email.get(em, {})
+
+        p_name = str(
+            usr.get("full_name")
+            or usr.get("name")
+            or s.get("user_name")
+            or reg.get("user_name")
+            or (em.split("@")[0].title() if "@" in em else "Participant")
+        )
+        p_phone = str(usr.get("phone_number") or usr.get("phone") or reg.get("user_phone") or "")
+        reg_ref = str(s.get("registration_reference") or reg.get("registration_reference") or (f"CRG-{str(reg['_id'])[:8]}" if reg.get("_id") else f"SUB-{s_id[:8]}"))
+        p_cat = str(s.get("category") or reg.get("category") or comp.get("category") or "General")
+        urls, primary_url = _extract_submission_media(s)
+
+        if search_clean:
+            haystack = f"{p_name} {em} {p_phone} {reg_ref} {s.get('title') or ''} {p_cat}".lower()
+            if search_clean not in haystack:
+                continue
+
+        is_v = bool(
+            usr.get("is_verified")
+            or usr.get("is_id_verified")
+            or usr.get("is_govt_id_verified")
+            or usr.get("verified_badge")
+            or usr.get("verified_tick")
+            or usr.get("kyc_status") == "VERIFIED"
+        )
+
+        enriched_subs.append({
+            "_id": s_id,
+            "submission_id": s_id,
+            "competition_id": str(comp["_id"]),
+            "registration_id": str(reg["_id"]) if reg.get("_id") else str(s.get("registration_id") or ""),
+            "registration_reference": reg_ref,
+            "user_email": em,
+            "user_name": p_name,
+            "name": p_name,
+            "user_phone": p_phone,
+            "profile_photo": str(usr.get("profile_photo") or usr.get("avatar") or ""),
+            "is_verified": is_v,
+            "category": p_cat,
+            "title": s.get("title"),
+            "description": s.get("description"),
+            "files": s.get("files", {}),
+            "image_urls": urls,
+            "primary_image_url": primary_url,
+            "artwork_url": primary_url,
+            "image_url": primary_url,
+            "status": str(s.get("status") or "SUBMITTED"),
+            "is_published_for_voting": bool(s.get("is_published_for_voting", False)),
+            "payment_status": str(reg.get("payment_status") or "PAID"),
+            "fee_paid": float(reg.get("fee", 0.0) or 0.0),
+            "audience_votes": vote_power_by_email.get(em, 0),
+            "vote_count": vote_count_by_email.get(em, 0),
+            "submitted_at": s.get("submitted_at"),
+            "updated_at": s.get("updated_at"),
+            "published_at": s.get("published_at"),
+        })
+
+    # Competition-wide summary counts (across all submissions in competition)
+    all_comp_subs = await competition_submission_collection.find({"competition_id": {"$in": comp_match}}).to_list(length=5000)
+    approved_cnt = sum(1 for x in all_comp_subs if str(x.get("status")).upper() == "APPROVED")
+    submitted_cnt = sum(1 for x in all_comp_subs if str(x.get("status")).upper() == "SUBMITTED")
+    rejected_cnt = sum(1 for x in all_comp_subs if str(x.get("status")).upper() == "REJECTED")
+    published_cnt = sum(1 for x in all_comp_subs if x.get("is_published_for_voting") is True)
+
+    paged_subs = enriched_subs[skip : skip + limit]
+    return {
+        "competition_id": str(comp["_id"]),
+        "competition_title": comp.get("title", "Competition"),
+        "is_published": bool(comp.get("is_published", False)),
+        "submissions_published": bool(comp.get("submissions_published", False)),
+        "judge_scoring_enabled": bool(comp.get("judge_scoring_enabled", False)),
+        "audience_voting_enabled": bool(comp.get("audience_voting_enabled", False)),
+        "voting_status": str(comp.get("voting_status", "CLOSED")),
+        "judging_status": str(comp.get("judging_status", "CLOSED")),
+        "total_registered": len(all_regs),
+        "confirmed_participants_count": len(confirmed_regs),
+        "total_candidates_participated": len(confirmed_regs),
+        "total_submissions": len(all_comp_subs),
+        "filtered_total": len(enriched_subs),
+        "approved_submissions_count": approved_cnt,
+        "submitted_pending_count": submitted_cnt,
+        "published_submissions_count": published_cnt,
+        "rejected_submissions_count": rejected_cnt,
+        "total_votes": sum(vote_power_by_email.values()),
+        "skip": skip,
+        "limit": limit,
+        "submissions": paged_subs,
+    }
+
+
+@router.post("/{comp_id}/submissions/publish")
+async def publish_competition_submissions(
+    comp_id: str,
+    req: Optional[SubmissionPublishReq] = Body(None),
+    admin: dict = Depends(get_current_admin),
+):
+    """
+    Admin publishes submitted artworks/pictures so normal website users can view them and vote.
+    - If submission_ids is provided, publishes those specific entries.
+    - Otherwise, publishes all valid (SUBMITTED / APPROVED) submissions in the competition.
+    - Automatically ensures competition & audience voting can be opened if requested.
+    """
+    c_oid = safe_object_id(comp_id)
+    comp = await competition_collection.find_one({"_id": c_oid}) if c_oid else None
+    if not comp:
+        comp = await competition_collection.find_one({"$or": [{"_id": str(comp_id)}, {"id": str(comp_id)}]})
+    if not comp:
+        raise HTTPException(status_code=404, detail="Competition not found")
+
+    comp_match = _build_comp_match(comp_id, comp)
+    body = req or SubmissionPublishReq()
+    now = datetime.now(timezone.utc)
+    admin_email = admin.get("email") or "admin"
+
+    sub_filter: Dict[str, Any] = {
+        "competition_id": {"$in": comp_match},
+        "status": {"$in": ["SUBMITTED", "APPROVED", "COMPLETED"]},
+    }
+    if body.submission_ids:
+        target_oids = [ObjectId(x) for x in body.submission_ids if ObjectId.is_valid(str(x))]
+        target_strs = [str(x).strip() for x in body.submission_ids if str(x).strip()]
+        sub_filter["$or"] = [
+            {"_id": {"$in": target_oids}},
+            {"_id": {"$in": target_strs}},
+            {"user_email": {"$in": [x.lower() for x in target_strs]}},
+        ]
+
+    upd_res = await competition_submission_collection.update_many(
+        sub_filter,
+        {
+            "$set": {
+                "status": "APPROVED",
+                "is_published_for_voting": True,
+                "published_at": now,
+                "published_by": admin_email,
+                "updated_at": now,
+            }
+        },
+    )
+
+    comp_update: Dict[str, Any] = {
+        "submissions_published": True,
+        "gallery_published": True,
+        "public_voting_gallery_enabled": True,
+        "submissions_published_at": now,
+        "submissions_published_by": admin_email,
+        "updated_at": now,
+    }
+    if body.publish_competition:
+        comp_update["is_published"] = True
+    if body.open_voting:
+        comp_update["audience_voting_enabled"] = True
+        comp_update["voting_status"] = "OPEN"
+
+    await competition_collection.update_one({"_id": comp["_id"]}, {"$set": comp_update})
+
+    comp_id_str = str(comp["_id"])
+    FastCache.delete(f"pub_gallery_{comp_id_str}")
+    FastCache.delete(f"pub_gallery_{comp_id}")
+    FastCache.delete(f"pub_lb_{comp_id_str}")
+    FastCache.delete(f"pub_lb_{comp_id}")
+
+    try:
+        await ws_manager.broadcast_to_competition(comp_id_str, {
+            "event": "submissions_published",
+            "type": "SUBMISSIONS_PUBLISHED",
+            "competition_id": comp_id_str,
+            "submissions_published": True,
+            "published_count": upd_res.modified_count,
+            "voting_status": comp_update.get("voting_status", comp.get("voting_status")),
+            "timestamp": now.isoformat(),
+        })
+    except Exception:
+        pass
+
+    await log_admin_action(
+        admin_email,
+        "publish_competition_submissions",
+        "competition",
+        comp_id_str,
+        metadata={"published_count": upd_res.modified_count, "open_voting": body.open_voting},
+    )
+
+    total_pub = await competition_submission_collection.count_documents({
+        "competition_id": {"$in": comp_match},
+        "is_published_for_voting": True,
+    })
+
+    return {
+        "success": True,
+        "message": f"Published {total_pub} submission(s) for public viewing and voting.",
+        "competition_id": comp_id_str,
+        "submissions_published": True,
+        "newly_published_count": upd_res.modified_count,
+        "total_published_submissions": total_pub,
+        "voting_status": comp_update.get("voting_status", comp.get("voting_status")),
+    }
+
+
+@router.post("/{comp_id}/submissions/unpublish")
+async def unpublish_competition_submissions(
+    comp_id: str,
+    submission_ids: Optional[List[str]] = Body(None, embed=True),
+    admin: dict = Depends(get_current_admin),
+):
+    """Unpublishes specific submissions or the entire public submissions gallery."""
+    c_oid = safe_object_id(comp_id)
+    comp = await competition_collection.find_one({"_id": c_oid}) if c_oid else None
+    if not comp:
+        comp = await competition_collection.find_one({"$or": [{"_id": str(comp_id)}, {"id": str(comp_id)}]})
+    if not comp:
+        raise HTTPException(status_code=404, detail="Competition not found")
+
+    comp_match = _build_comp_match(comp_id, comp)
+    now = datetime.now(timezone.utc)
+    sub_filter: Dict[str, Any] = {"competition_id": {"$in": comp_match}}
+
+    if submission_ids:
+        target_oids = [ObjectId(x) for x in submission_ids if ObjectId.is_valid(str(x))]
+        target_strs = [str(x).strip() for x in submission_ids if str(x).strip()]
+        sub_filter["$or"] = [{"_id": {"$in": target_oids}}, {"_id": {"$in": target_strs}}]
+    else:
+        await competition_collection.update_one(
+            {"_id": comp["_id"]},
+            {"$set": {
+                "submissions_published": False,
+                "gallery_published": False,
+                "public_voting_gallery_enabled": False,
+                "updated_at": now,
+            }},
+        )
+
+    res = await competition_submission_collection.update_many(
+        sub_filter,
+        {"$set": {"is_published_for_voting": False, "updated_at": now}},
+    )
+
+    comp_id_str = str(comp["_id"])
+    FastCache.delete(f"pub_gallery_{comp_id_str}")
+    FastCache.delete(f"pub_gallery_{comp_id}")
+
+    return {
+        "success": True,
+        "message": "Submissions unpublished from public gallery.",
+        "competition_id": comp_id_str,
+        "unpublished_count": res.modified_count,
+        "submissions_published": bool(submission_ids),
+    }
+
+
+@router.patch("/{comp_id}/submissions/{submission_id}/status")
+@router.post("/{comp_id}/submissions/{submission_id}/status")
+async def update_single_submission_status(
+    comp_id: str,
+    submission_id: str,
+    req: SubmissionStatusUpdateReq,
+    admin: dict = Depends(get_current_admin),
+):
+    """Admin approves, publishes, or rejects an individual candidate's submission."""
+    c_oid = safe_object_id(comp_id)
+    comp = await competition_collection.find_one({"_id": c_oid}) if c_oid else None
+    if not comp:
+        comp = await competition_collection.find_one({"$or": [{"_id": str(comp_id)}, {"id": str(comp_id)}]})
+    if not comp:
+        raise HTTPException(status_code=404, detail="Competition not found")
+
+    comp_match = _build_comp_match(comp_id, comp)
+    s_conds: List[Dict[str, Any]] = [{"_id": str(submission_id)}]
+    if ObjectId.is_valid(str(submission_id)):
+        s_conds.append({"_id": ObjectId(str(submission_id))})
+
+    sub = await competition_submission_collection.find_one({
+        "competition_id": {"$in": comp_match},
+        "$or": s_conds,
+    })
+    if not sub:
+        raise HTTPException(status_code=404, detail="Submission not found")
+
+    now = datetime.now(timezone.utc)
+    admin_email = admin.get("email") or "admin"
+    upd: Dict[str, Any] = {"updated_at": now, "reviewed_by": admin_email, "reviewed_at": now}
+
+    if req.status:
+        new_stat = req.status.strip().upper()
+        if new_stat not in ("SUBMITTED", "APPROVED", "REJECTED", "UNDER_REVIEW"):
+            raise HTTPException(status_code=400, detail="Invalid submission status.")
+        upd["status"] = new_stat
+        if new_stat == "REJECTED":
+            upd["is_published_for_voting"] = False
+            if req.rejection_reason:
+                upd["rejection_reason"] = req.rejection_reason
+
+    if req.is_published_for_voting is not None:
+        upd["is_published_for_voting"] = bool(req.is_published_for_voting)
+        if req.is_published_for_voting:
+            upd.setdefault("status", "APPROVED")
+            upd["published_at"] = now
+            upd["published_by"] = admin_email
+    elif upd.get("status") == "APPROVED" and req.is_published_for_voting is None:
+        upd["is_published_for_voting"] = True
+        upd["published_at"] = now
+        upd["published_by"] = admin_email
+
+    if req.notes is not None:
+        upd["admin_notes"] = req.notes
+
+    await competition_submission_collection.update_one({"_id": sub["_id"]}, {"$set": upd})
+
+    if upd.get("is_published_for_voting"):
+        await competition_collection.update_one(
+            {"_id": comp["_id"]},
+            {"$set": {"submissions_published": True, "gallery_published": True, "updated_at": now}},
+        )
+
+    comp_id_str = str(comp["_id"])
+    FastCache.delete(f"pub_gallery_{comp_id_str}")
+    FastCache.delete(f"pub_gallery_{comp_id}")
+
+    return {
+        "success": True,
+        "submission_id": str(sub["_id"]),
+        "status": upd.get("status", sub.get("status")),
+        "is_published_for_voting": upd.get("is_published_for_voting", sub.get("is_published_for_voting", False)),
+        "message": "Submission status updated successfully.",
+    }
+
+
+@router.post("/{comp_id}/submissions/{submission_id}/publish")
+async def publish_single_submission(comp_id: str, submission_id: str, admin: dict = Depends(get_current_admin)):
+    """Shortcut endpoint to approve & publish a single submission for public voting."""
+    return await update_single_submission_status(
+        comp_id=comp_id,
+        submission_id=submission_id,
+        req=SubmissionStatusUpdateReq(status="APPROVED", is_published_for_voting=True),
+        admin=admin,
+    )
+
+
+@router.post("/{comp_id}/submissions/{submission_id}/reject")
+async def reject_single_submission(
+    comp_id: str,
+    submission_id: str,
+    rejection_reason: Optional[str] = Body(None, embed=True),
+    admin: dict = Depends(get_current_admin),
+):
+    """Shortcut endpoint to reject and hide a single submission from public voting."""
+    return await update_single_submission_status(
+        comp_id=comp_id,
+        submission_id=submission_id,
+        req=SubmissionStatusUpdateReq(status="REJECTED", is_published_for_voting=False, rejection_reason=rejection_reason),
+        admin=admin,
+    )
+
+
+@router.post("/{comp_id}/results/finalize-by-votes")
+async def finalize_competition_by_votes(
+    comp_id: str,
+    req: Optional[FinalizeByVotesReq] = Body(None),
+    admin: dict = Depends(get_current_admin),
+):
+    """
+    Production-ready Vote-Only Finalization & Winner Selection (when Judging is OFF).
+    - Optionally closes audience voting.
+    - Computes authoritative ranking strictly on audience vote tallies.
+    - Saves approved/published result snapshot & leaderboard entries.
+    - Selects top N winners (overall & per-category).
+    """
+    c_oid = safe_object_id(comp_id)
+    comp = await competition_collection.find_one({"_id": c_oid}) if c_oid else None
+    if not comp:
+        comp = await competition_collection.find_one({"$or": [{"_id": str(comp_id)}, {"id": str(comp_id)}]})
+    if not comp:
+        raise HTTPException(status_code=404, detail="Competition not found")
+
+    if not comp.get("audience_voting_enabled"):
+        raise HTTPException(status_code=400, detail="Audience voting is not enabled for this competition.")
+
+    body = req or FinalizeByVotesReq()
+    now = datetime.now(timezone.utc)
+    admin_email = admin.get("email") or "admin"
+    comp_id_str = str(comp["_id"])
+
+    if body.close_voting:
+        await competition_collection.update_one(
+            {"_id": comp["_id"]},
+            {"$set": {"voting_status": "CLOSED", "updated_at": now}},
+        )
+        comp["voting_status"] = "CLOSED"
+
+    # Enforce vote-only ranking context when judging is OFF (or explicitly finalizing by votes)
+    vote_comp = dict(comp)
+    vote_comp["audience_voting_enabled"] = True
+    if not vote_comp.get("judge_scoring_enabled"):
+        vote_comp["judge_scoring_enabled"] = False
+
+    leaderboard, category_leaderboards, ranking_mode = await _compute_competition_ranking(
+        comp_id=comp_id_str,
+        comp=vote_comp,
+        locked_only=False,
+        require_submissions=True,
+    )
+
+    comp_match = _build_comp_match(comp_id, comp)
+    await leaderboard_result_collection.delete_many({"competition_id": {"$in": comp_match}})
+    if leaderboard:
+        lb_docs = []
+        for item in leaderboard:
+            d = dict(item)
+            d["competition_id"] = comp_id_str
+            d["status"] = "PUBLISHED" if body.publish_results else "APPROVED"
+            lb_docs.append(d)
+        await leaderboard_result_collection.insert_many(lb_docs)
+
+    winners = leaderboard[:body.top_n_winners]
+    category_winners = {cat: rows[:body.top_n_winners] for cat, rows in category_leaderboards.items()}
+
+    from app.core.database import db
+    result_snapshots = db["result_snapshots"]
+    await result_snapshots.delete_many({"competition_id": {"$in": comp_match}, "is_published": False})
+
+    snapshot_doc = {
+        "competition_id": comp_id_str,
+        "calculated_at": now,
+        "ranking_mode": ranking_mode,
+        "leaderboard": leaderboard,
+        "category_leaderboards": category_leaderboards,
+        "categories": list(category_leaderboards.keys()),
+        "winners": winners,
+        "category_winners": category_winners,
+        "is_approved": True,
+        "is_published": bool(body.publish_results),
+        "approved_by": admin_email,
+        "approved_at": now,
+        "published_by": admin_email if body.publish_results else None,
+        "published_at": now if body.publish_results else None,
+    }
+    snap_res = await result_snapshots.insert_one(snapshot_doc)
+
+    comp_set: Dict[str, Any] = {
+        "result_status": "PUBLISHED" if body.publish_results else "APPROVED",
+        "results_approved_at": now,
+        "updated_at": now,
+    }
+    if body.publish_results:
+        comp_set["results_published"] = True
+        comp_set["results_published_at"] = now
+        comp_set["score_visible_for_public"] = True
+
+    await competition_collection.update_one({"_id": comp["_id"]}, {"$set": comp_set})
+
+    FastCache.delete(f"pub_lb_{comp_id_str}")
+    FastCache.delete(f"pub_lb_{comp_id}")
+    FastCache.delete(f"pub_gallery_{comp_id_str}")
+
+    if body.publish_results:
+        try:
+            await ws_manager.broadcast_to_competition(comp_id_str, {
+                "event": "results_published",
+                "type": "RESULTS_PUBLISHED",
+                "competition_id": comp_id_str,
+                "ranking_mode": ranking_mode,
+                "results_published": True,
+                "winners": winners,
+                "timestamp": now.isoformat(),
+            })
+        except Exception:
+            pass
+
+    return {
+        "success": True,
+        "message": "Competition finalized and winners selected based on audience votes.",
+        "snapshot_id": str(snap_res.inserted_id),
+        "competition_id": comp_id_str,
+        "ranking_mode": ranking_mode,
+        "results_published": bool(body.publish_results),
+        "total_ranked": len(leaderboard),
+        "winners": winners,
+        "category_winners": category_winners,
+        "leaderboard": leaderboard,
+        "category_leaderboards": category_leaderboards,
+    }
+
+
+@router.get("/{comp_id}/winners")
+async def get_competition_winners_admin(
+    comp_id: str,
+    top_n: int = Query(3, ge=1, le=50),
+    category: Optional[str] = Query(None),
+    admin: dict = Depends(get_current_admin),
+):
+    """Admin endpoint to preview or inspect current top winners (by votes or combined ranking)."""
+    c_oid = safe_object_id(comp_id)
+    comp = await competition_collection.find_one({"_id": c_oid}) if c_oid else None
+    if not comp:
+        comp = await competition_collection.find_one({"$or": [{"_id": str(comp_id)}, {"id": str(comp_id)}]})
+    if not comp:
+        raise HTTPException(status_code=404, detail="Competition not found")
+
+    leaderboard, category_leaderboards, ranking_mode = await _compute_competition_ranking(
+        comp_id=str(comp["_id"]),
+        comp=comp,
+        locked_only=False,
+        require_submissions=True,
+    )
+    target = leaderboard
+    if category and category.strip() and category.strip().upper() != "ALL":
+        c_clean = category.strip().lower()
+        matched_cat = next((k for k in category_leaderboards if k.strip().lower() == c_clean), None)
+        target = category_leaderboards[matched_cat] if matched_cat else [
+            x for x in leaderboard if (x.get("category") or "").strip().lower() == c_clean
+        ]
+
+    return {
+        "competition_id": str(comp["_id"]),
+        "competition_title": comp.get("title", "Competition"),
+        "ranking_mode": ranking_mode,
+        "judge_scoring_enabled": bool(comp.get("judge_scoring_enabled", False)),
+        "audience_voting_enabled": bool(comp.get("audience_voting_enabled", False)),
+        "results_published": bool(comp.get("results_published", False)),
+        "winners": target[:top_n],
+        "category_winners": {cat: rows[:top_n] for cat, rows in category_leaderboards.items()},
+        "total_ranked": len(target),
     }
 
 

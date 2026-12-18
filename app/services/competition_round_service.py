@@ -384,10 +384,14 @@ class CompetitionRoundService:
             sub_query["user_email"] = {"$in": emails}
         subs = await competition_submission_collection.find(sub_query).to_list(length=len(emails) * 2 + 10)
         sub_map = {}
+        sub_id_to_email = {}
         for s in subs:
             em = (s.get("user_email") or "").strip().lower()
+            s_id_str = str(s.get("_id") or "").strip()
             if em and em not in sub_map:
                 sub_map[em] = s
+            if s_id_str and em:
+                sub_id_to_email[s_id_str] = em
 
         # Fetch users
         users_map = {}
@@ -461,7 +465,9 @@ class CompetitionRoundService:
         round_votes = await audience_vote_collection.find(vote_filter).to_list(length=5000)
         votes_by_email: Dict[str, int] = {}
         for v in round_votes:
-            em = (v.get("participant_id") or v.get("voter_email") or "").strip().lower()
+            raw_pid = str(v.get("participant_id") or "").strip()
+            raw_sid = str(v.get("submission_id") or "").strip()
+            em = (sub_id_to_email.get(raw_sid) or sub_id_to_email.get(raw_pid) or raw_pid).strip().lower()
             p_val = int(v.get("voting_power") or 1)
             if em:
                 votes_by_email[em] = votes_by_email.get(em, 0) + p_val
@@ -506,12 +512,21 @@ class CompetitionRoundService:
 
             is_p = bool(r.get("is_present", False) or r.get("attendance_status") == "PRESENT")
 
+            sub_files = sub.get("files", {}) if sub else {}
+            sub_urls = [str(u) for u in sub_files.values() if isinstance(u, str) and u.strip()] if isinstance(sub_files, dict) else []
+            art_url = (sub.get("artwork_url") or sub.get("primary_image_url") or (sub_urls[0] if sub_urls else "")) if sub else ""
+
             entry: Dict[str, Any] = {
                 "participant_id": em,
                 "email": em,
                 "name": name,
                 "profile_photo": photo,
                 "category": p_cat,
+                "submission_id": str(sub["_id"]) if sub and sub.get("_id") else None,
+                "artwork_url": art_url,
+                "primary_image_url": art_url,
+                "files": sub_files,
+                "title": sub.get("title") if sub else None,
                 "judge_score": avg_judge_score,
                 "judge_score_count": len(p_scores),
                 "audience_votes": p_votes,

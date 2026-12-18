@@ -244,6 +244,7 @@ class CompetitionCreateReq(BaseModel):
     is_offline: Optional[bool] = False
     event_mode: Optional[str] = "ONLINE"
     allow_file_upload: Optional[bool] = None
+    allow_image_upload: Optional[bool] = None
     allow_video_link: Optional[bool] = None
     allow_audio_upload: Optional[bool] = None
     submission_formats: Optional[List[str]] = None
@@ -255,6 +256,9 @@ class CompetitionCreateReq(BaseModel):
     total_rounds: Optional[int] = None
     score_visible_for_public: Optional[bool] = None
     results_published: Optional[bool] = None
+    submissions_published: Optional[bool] = False
+    gallery_published: Optional[bool] = None
+    public_voting_gallery_enabled: Optional[bool] = None
     result_status: Optional[str] = None
     voting_status: Optional[str] = None
     judging_status: Optional[str] = None
@@ -303,6 +307,7 @@ class CompetitionUpdateReq(BaseModel):
     is_offline: Optional[bool] = False
     event_mode: Optional[str] = "ONLINE"
     allow_file_upload: Optional[bool] = None
+    allow_image_upload: Optional[bool] = None
     allow_video_link: Optional[bool] = None
     allow_audio_upload: Optional[bool] = None
     submission_formats: Optional[List[str]] = None
@@ -314,6 +319,9 @@ class CompetitionUpdateReq(BaseModel):
     total_rounds: Optional[int] = None
     score_visible_for_public: Optional[bool] = None
     results_published: Optional[bool] = None
+    submissions_published: Optional[bool] = None
+    gallery_published: Optional[bool] = None
+    public_voting_gallery_enabled: Optional[bool] = None
     result_status: Optional[str] = None
     voting_status: Optional[str] = None
     judging_status: Optional[str] = None
@@ -404,3 +412,39 @@ class StageOrderUpdateReq(BaseModel):
 class StageScoreReq(BaseModel):
     scores: Dict[str, float]
     comments: Optional[str] = None
+
+
+# ── Submission Gallery & Vote-Based Selection Schemas ──
+
+class SubmissionPublishReq(BaseModel):
+    submission_ids: Optional[List[str]] = Field(
+        None,
+        description="Specific submission IDs to publish. If omitted/empty, publishes all valid SUBMITTED/APPROVED submissions."
+    )
+    open_voting: bool = Field(
+        True,
+        description="If True, ensures audience voting is enabled and voting_status is OPEN."
+    )
+    publish_competition: bool = Field(
+        True,
+        description="If True, ensures the competition itself is marked is_published=True so public users can see it."
+    )
+
+
+class SubmissionStatusUpdateReq(BaseModel):
+    status: Optional[str] = Field(
+        None,
+        description="Submission review status: 'APPROVED', 'REJECTED', or 'SUBMITTED'"
+    )
+    is_published_for_voting: Optional[bool] = Field(
+        None,
+        description="Whether this submission is published to normal users for public viewing and voting."
+    )
+    notes: Optional[str] = None
+    rejection_reason: Optional[str] = None
+
+
+class FinalizeByVotesReq(BaseModel):
+    top_n_winners: int = Field(3, ge=1, le=50, description="Number of top voted winners to highlight")
+    publish_results: bool = Field(True, description="Automatically publish the final vote-based leaderboard and winners")
+    close_voting: bool = Field(True, description="Close audience voting before locking final vote tallies")

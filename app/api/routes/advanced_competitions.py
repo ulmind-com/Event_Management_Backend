@@ -923,6 +923,8 @@ async def submit_files(
     comp_id: str,
     files: list[UploadFile] = File(..., description="Multipart files or text files containing YouTube links"),
     field_names: str = Form(..., description="JSON-encoded array of strings or comma-separated list of field names matching dynamic fields"),
+    title: Optional[str] = Form(None, description="Optional title/name of the submitted entry or artwork"),
+    description: Optional[str] = Form(None, description="Optional description or caption for the submission"),
     user: dict = Depends(get_current_user),
 ):
     """
@@ -1018,6 +1020,16 @@ async def submit_files(
         for vf in valid_field_names
     ]
 
+    # Graceful alias resolution when competition uses standard single file/image field
+    if (
+        len(norm_valid_fields) == 1
+        and norm_valid_fields[0] in ("file_submission", "artwork_image")
+        and len(normalized_provided) == 1
+        and normalized_provided[0].lower() in ("file", "file_submission", "image", "artwork", "artwork_image", "art", "picture", "photo")
+    ):
+        normalized_provided[0] = norm_valid_fields[0]
+        provided_fields[0] = valid_field_names[0]
+
     # Validate that every provided field matches an enabled competition field
     if norm_valid_fields:
         for pf, norm_pf in zip(provided_fields, normalized_provided):
@@ -1061,6 +1073,7 @@ async def submit_files(
 
         is_video_field = field_type == "VIDEO" or "video" in field_name_lower
         is_audio_field = field_type == "AUDIO" or "audio" in field_name_lower
+        is_image_field = field_type == "IMAGE"
         is_dual_field = is_video_field and is_audio_field
 
         # 1. Check if submission is a web link (YouTube video link)
@@ -1131,12 +1144,19 @@ async def submit_files(
                 )
             await AudioValidator.validate_audio_file(file_obj, field_name, allow_video_to_audio=True)
         else:
-            # 4. General file upload verification
+            # 4. General / Image file upload verification
             if not allow_file:
                 raise HTTPException(
                     status_code=400,
                     detail=f"File uploads are not allowed for this competition."
                 )
+            if is_image_field:
+                allowed_img_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+                if file_ext not in allowed_img_exts and not ct.startswith("image/"):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Only image files (PNG, JPG, JPEG, WEBP, GIF) are allowed for '{field_name}'."
+                    )
 
         # 5. Stream to Cloudinary (transcode uploaded audio/music to universal MP3 for Admin/Stage playback)
         await file_obj.seek(0)
@@ -1185,7 +1205,6 @@ async def submit_files(
     sub_category = reg.get("category") or comp.get("category") or "General"
     sub_dob = reg.get("date_of_birth") or user.get("date_of_birth") or user.get("dob")
     sub_age = reg.get("age") or user.get("age")
-
     if existing_sub:
         prev_files = existing_sub.get("files") if isinstance(existing_sub.get("files"), dict) else {}
         merged_files = {**prev_files, **uploaded_urls}
@@ -1197,36 +1216,71 @@ async def submit_files(
     media_meta = CompetitionStageService._extract_submission_media({"files": merged_files})
     primary_sub_url = media_meta["submission_url"] or next(iter(merged_files.values()), None)
     primary_audio_url = media_meta["audio_url"]
+    p_name = str(reg.get("user_name") or user.get("full_name") or user.get("name") or user_email.split("@")[0].title())
+    media_urls = [str(u) for u in merged_files.values() if isinstance(u, str) and u.strip()]
+    primary_media_url = primary_sub_url or (media_urls[0] if media_urls else "")
+    clean_title = title.strip() if title and title.strip() else (existing_sub.get("title") if existing_sub else None)
+    clean_desc = description.strip() if description and description.strip() else (existing_sub.get("description") if existing_sub else None)
+
+    # New submissions stay unpublished for voting until admin publishes, unless competition gallery is already published
+    default_pub_for_voting = bool(comp.get("submissions_published", False))
 
     if existing_sub:
+        update_sub_fields = {
+            "competition_id": str(comp_id),
+            "user_email": user_email,
+            "user_id": str(user.get("_id") or ""),
+            "user_name": p_name,
+            "registration_id": str(reg.get("_id") or ""),
+            "registration_reference": reg.get("registration_reference") or f"CRG-{str(reg.get('_id', ''))[:8]}",
+            "files": merged_files,
+            "audio_url": primary_audio_url,
+            "submission_url": primary_sub_url,
+            "media_url": primary_sub_url,
+            "image_urls": media_urls,
+            "primary_image_url": primary_media_url,
+            "artwork_url": primary_media_url,
+            "image_url": primary_media_url,
+            "category": sub_category,
+            "date_of_birth": sub_dob,
+            "age": sub_age,
+            "status": existing_sub.get("status") if existing_sub.get("status") in ("APPROVED", "Scored") else SubmissionStatus.SUBMITTED.value,
+            "updated_at": now_utc,
+        }
+        if clean_title is not None:
+            update_sub_fields["title"] = clean_title
+        if clean_desc is not None:
+            update_sub_fields["description"] = clean_desc
+        if "is_published_for_voting" not in existing_sub:
+            update_sub_fields["is_published_for_voting"] = default_pub_for_voting
+
         await competition_submission_collection.update_one(
             {"_id": existing_sub["_id"]},
-            {"$set": {
-                "competition_id": str(comp_id),
-                "user_email": user_email,
-                "files": merged_files,
-                "audio_url": primary_audio_url,
-                "submission_url": primary_sub_url,
-                "media_url": primary_sub_url,
-                "category": sub_category,
-                "date_of_birth": sub_dob,
-                "age": sub_age,
-                "status": existing_sub.get("status") if existing_sub.get("status") in ("APPROVED", "Scored") else SubmissionStatus.SUBMITTED.value,
-                "updated_at": now_utc,
-            }}
+            {"$set": update_sub_fields}
         )
         sub_id = str(existing_sub["_id"])
     else:
         doc = {
             "competition_id": str(comp_id),
             "user_email": user_email,
+            "user_id": str(user.get("_id") or ""),
+            "user_name": p_name,
+            "registration_id": str(reg.get("_id") or ""),
+            "registration_reference": reg.get("registration_reference") or f"CRG-{str(reg.get('_id', ''))[:8]}",
             "category": sub_category,
             "date_of_birth": sub_dob,
             "age": sub_age,
+            "title": clean_title,
+            "description": clean_desc,
             "files": merged_files,
             "audio_url": primary_audio_url,
             "submission_url": primary_sub_url,
             "media_url": primary_sub_url,
+            "image_urls": media_urls,
+            "primary_image_url": primary_media_url,
+            "artwork_url": primary_media_url,
+            "image_url": primary_media_url,
+            "is_published_for_voting": default_pub_for_voting,
             "status": SubmissionStatus.SUBMITTED.value,
             "submitted_at": now_utc,
             "updated_at": now_utc,
@@ -1240,6 +1294,8 @@ async def submit_files(
             {"competition_id": str(comp_id), "user_email": {"$regex": f"^{re.escape(user_email)}$", "$options": "i"}},
             {"$set": {
                 "submission_id": sub_id,
+                "has_submitted": True,
+                "submitted_at": now_utc,
                 "submission_url": primary_sub_url,
                 "audio_url": primary_audio_url,
                 "updated_at": now_utc,
@@ -1280,6 +1336,7 @@ async def submit_files(
     except Exception:
         pass
 
+    pub_flag = existing_sub.get("is_published_for_voting", default_pub_for_voting) if existing_sub else default_pub_for_voting
     return {
         "message": "Submission updated successfully" if is_edit else "Submission successful",
         "is_update": is_edit,
@@ -1287,6 +1344,13 @@ async def submit_files(
         "files": merged_files,
         "audio_url": primary_audio_url,
         "submission_url": primary_sub_url,
+        "image_urls": media_urls,
+        "primary_image_url": primary_media_url,
+        "artwork_url": primary_media_url,
+        "title": clean_title,
+        "description": clean_desc,
+        "status": update_sub_fields["status"] if existing_sub else SubmissionStatus.SUBMITTED.value,
+        "is_published_for_voting": pub_flag,
         "updated_at": now_utc.isoformat(),
         "category": sub_category,
     }

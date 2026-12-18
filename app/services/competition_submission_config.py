@@ -18,6 +18,7 @@ def normalize_submission_settings(data: Dict[str, Any], is_update: bool = False)
     """
     # Check if any submission format toggle was provided in data
     raw_file = data.get("allow_file_upload")
+    raw_image = data.get("allow_image_upload")
     raw_video = data.get("allow_video_link")
     raw_audio = data.get("allow_audio_upload")
     raw_formats = data.get("submission_formats")
@@ -26,7 +27,7 @@ def normalize_submission_settings(data: Dict[str, Any], is_update: bool = False)
         raw_cfg = raw_cfg.model_dump()
     raw_dyn = data.get("dynamic_submission_fields")
 
-    has_explicit_flags = any(v is not None for v in [raw_file, raw_video, raw_audio])
+    has_explicit_flags = any(v is not None for v in [raw_file, raw_image, raw_video, raw_audio])
     has_formats = bool(raw_formats and isinstance(raw_formats, list))
     has_cfg = bool(raw_cfg and isinstance(raw_cfg, dict))
     has_dyn = bool(raw_dyn and isinstance(raw_dyn, list) and len(raw_dyn) > 0)
@@ -36,12 +37,17 @@ def normalize_submission_settings(data: Dict[str, Any], is_update: bool = False)
         return data
 
     f_enabled = False
+    img_only = False
     v_enabled = False
     a_enabled = False
 
     if has_explicit_flags:
         if raw_file is not None:
             f_enabled = bool(raw_file)
+        if raw_image is True:
+            if not raw_file:
+                img_only = True
+            f_enabled = True
         if raw_video is not None:
             v_enabled = bool(raw_video)
         if raw_audio is not None:
@@ -49,8 +55,10 @@ def normalize_submission_settings(data: Dict[str, Any], is_update: bool = False)
 
     elif has_formats:
         fmt_upper = [str(x).strip().upper() for x in raw_formats if x]
-        if any(x in fmt_upper for x in ["FILE", "FILES", "DOCUMENT", "IMAGE"]):
+        if any(x in fmt_upper for x in ["FILE", "FILES", "DOCUMENT", "IMAGE", "ART", "PHOTO", "PICTURE"]):
             f_enabled = True
+            if "IMAGE" in fmt_upper and not any(x in fmt_upper for x in ["FILE", "FILES", "DOCUMENT"]):
+                img_only = True
         if any(x in fmt_upper for x in ["VIDEO", "VIDEO_LINK", "YOUTUBE", "VIDEO_URL"]):
             v_enabled = True
         if any(x in fmt_upper for x in ["AUDIO", "AUDIO_UPLOAD", "MP3", "AUDIO_FILE"]):
@@ -133,16 +141,28 @@ def normalize_submission_settings(data: Dict[str, Any], is_update: bool = False)
         # Synthesize standard dynamic fields according to whichever toggles admin enabled
         order = 1
         if f_enabled:
-            final_fields.append({
-                "name": "file_submission",
-                "label": "File Upload",
-                "type": FieldType.DOCUMENT.value,
-                "description": "Upload document or image entry (.pdf, .png, .jpg, .docx, .zip)",
-                "required": True,
-                "allowed_formats": ["pdf", "docx", "doc", "png", "jpg", "jpeg", "zip"],
-                "max_size_mb": 25.0,
-                "display_order": order
-            })
+            if img_only:
+                final_fields.append({
+                    "name": "artwork_image",
+                    "label": "Artwork / Image Upload",
+                    "type": FieldType.IMAGE.value,
+                    "description": "Upload image / artwork entry (.png, .jpg, .jpeg, .webp, .gif)",
+                    "required": True,
+                    "allowed_formats": ["png", "jpg", "jpeg", "webp", "gif"],
+                    "max_size_mb": 25.0,
+                    "display_order": order
+                })
+            else:
+                final_fields.append({
+                    "name": "file_submission",
+                    "label": "File Upload",
+                    "type": FieldType.DOCUMENT.value,
+                    "description": "Upload document or image entry (.pdf, .png, .jpg, .webp, .docx, .zip)",
+                    "required": True,
+                    "allowed_formats": ["pdf", "docx", "doc", "png", "jpg", "jpeg", "webp", "gif", "zip"],
+                    "max_size_mb": 25.0,
+                    "display_order": order
+                })
             order += 1
 
         if v_enabled:
@@ -175,8 +195,8 @@ def normalize_submission_settings(data: Dict[str, Any], is_update: bool = False)
     allowed_types = []
     desc_parts = []
     if f_enabled:
-        allowed_types.append("FILE")
-        desc_parts.append("File Upload (PDF/Images/Docs)")
+        allowed_types.append("IMAGE" if img_only else "FILE")
+        desc_parts.append("Image / Artwork Upload (PNG/JPG/WEBP)" if img_only else "File Upload (PDF/Images/Docs)")
     if v_enabled:
         allowed_types.append("VIDEO_LINK")
         desc_parts.append("YouTube Video Link")
@@ -186,6 +206,10 @@ def normalize_submission_settings(data: Dict[str, Any], is_update: bool = False)
 
     submission_format_config = {
         "allow_file_upload": f_enabled,
+        "allow_image_upload": bool(img_only or raw_image or any(
+            isinstance(f, dict) and str(f.get("type", "")).upper() == "IMAGE"
+            for f in final_fields
+        )),
         "allow_video_link": v_enabled,
         "allow_audio_upload": a_enabled,
         "allowed_submission_types": allowed_types,
@@ -196,6 +220,8 @@ def normalize_submission_settings(data: Dict[str, Any], is_update: bool = False)
 
     # Assign normalized values back to data
     data["allow_file_upload"] = f_enabled
+    if raw_image is not None or img_only:
+        data["allow_image_upload"] = bool(img_only or raw_image)
     data["allow_video_link"] = v_enabled
     data["allow_audio_upload"] = a_enabled
     data["submission_formats"] = allowed_types

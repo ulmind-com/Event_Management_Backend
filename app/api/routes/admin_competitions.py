@@ -51,7 +51,7 @@ from app.services.cloudinary_srv import (
     delete_cloudinary_asset_by_url,
 )
 from app.services.audio_validator import AudioValidator
-from app.services.competition_lifecycle import dedupe_id_variants
+from app.services.competition_lifecycle import dedupe_id_variants, ci_email_eq, ci_email_in_query
 
 
 def _invalidate_comp_public_caches(comp_id: str) -> None:
@@ -385,7 +385,7 @@ async def _compute_competition_ranking(
     emails = list(participants_map.keys())
     users_map: Dict[str, dict] = {}
     if emails:
-        usrs = await user_collection.find({"email": {"$in": emails}}).to_list(length=len(emails) * 2)
+        usrs = await user_collection.find(ci_email_in_query(emails)).to_list(length=len(emails) * 2)
         users_map = {(u.get("email") or "").strip().lower(): u for u in usrs}
 
     max_judge_score = sum(crit.get("max_score", 0) for crit in comp.get("judging_criteria", []))
@@ -1154,9 +1154,9 @@ async def approve_results(comp_id: str, admin: dict = Depends(get_current_admin)
         for s in score_agg:
             sub = await competition_submission_collection.find_one({"_id": ObjectId(s["_id"]) if ObjectId.is_valid(s["_id"]) else s["_id"]})
             user_email = sub.get("user_email") if sub else ""
-            user_info = await user_collection.find_one({"email": user_email}) if user_email else None
+            user_info = await user_collection.find_one({"email": ci_email_eq(user_email)}) if user_email else None
             p_name = (user_info.get("full_name") or user_info.get("name") or sub.get("name") or user_email.split("@")[0].title()) if user_email else "Contestant"
-            reg = await competition_registration_collection.find_one({"competition_id": comp_id, "user_email": user_email}) if user_email else None
+            reg = await competition_registration_collection.find_one({"competition_id": comp_id, "user_email": ci_email_eq(user_email)}) if user_email else None
             cat = (reg.get("category") if reg else None) or (sub.get("category") if sub else None) or comp.get("category") or "General"
             _, art_url = _extract_submission_media(sub)
 
@@ -1566,7 +1566,7 @@ async def export_participants_pdf(comp_id: str, admin: dict = Depends(get_curren
     # Fetch user details
     participants_data = []
     for sub in submissions:
-        user = await user_collection.find_one({"email": sub.get("user_email")}) if sub.get("user_email") else None
+        user = await user_collection.find_one({"email": ci_email_eq(sub.get("user_email"))}) if sub.get("user_email") else None
         if user:
             is_v = bool(
                 user.get("is_verified")
@@ -2047,18 +2047,21 @@ async def list_competition_participants(
 
     users_map = {}
     if emails:
-        usrs = await user_collection.find({"email": {"$in": emails}}).to_list(length=len(emails))
-        users_map = {u.get("email"): u for u in usrs}
+        usrs = await user_collection.find(ci_email_in_query(emails)).to_list(length=len(emails) * 2)
+        for u in usrs:
+            raw_uem = (u.get("email") or "").strip()
+            if raw_uem:
+                users_map[raw_uem] = u
+                users_map[raw_uem.lower()] = u
 
     submissions_map = {}
     if emails:
         from app.services.competition_stage_service import CompetitionStageService
-        email_variants = list({e for em in emails for e in (em, em.lower()) if e})
         raw_sub_docs_by_email: Dict[str, dict] = {}
         subs = await competition_submission_collection.find({
             "competition_id": {"$in": comp_match},
-            "user_email": {"$in": email_variants}
-        }).to_list(length=len(email_variants) * 3)
+            **ci_email_in_query(emails, field="user_email"),
+        }).to_list(length=max(len(emails) * 3, 50))
         for s in subs:
             u_em = (s.get("user_email") or "").strip()
             if not u_em:
@@ -2077,7 +2080,11 @@ async def list_competition_participants(
                 "submitted_at": s.get("submitted_at"),
                 "updated_at": s.get("updated_at"),
                 "files": media_meta["files"] or s.get("files", {}),
+                "media_type": media_meta["media_type"],
+                "media_files": media_meta["media_files"],
                 "audio_url": media_meta["audio_url"],
+                "video_url": media_meta.get("video_url"),
+                "youtube_url": media_meta.get("youtube_url"),
                 "submission_url": media_meta["submission_url"],
                 "image_urls": s_urls,
                 "primary_image_url": s_primary,
@@ -2353,7 +2360,7 @@ async def list_competition_submissions_admin(
     emails = list({(s.get("user_email") or "").strip().lower() for s in all_subs if s.get("user_email")})
     users_map: Dict[str, dict] = {}
     if emails:
-        usrs = await user_collection.find({"email": {"$in": emails}}).to_list(length=len(emails) * 2)
+        usrs = await user_collection.find(ci_email_in_query(emails)).to_list(length=len(emails) * 2)
         users_map = {(u.get("email") or "").strip().lower(): u for u in usrs}
 
     # Aggregate votes once for the whole competition
@@ -3722,7 +3729,7 @@ async def get_competition_attendance(comp_id: str, admin: dict = Depends(get_cur
     emails = list({(r.get("user_email") or r.get("email") or "").strip().lower() for r in regs if (r.get("user_email") or r.get("email"))})
     user_map = {}
     if emails:
-        users = await user_collection.find({"email": {"$in": emails}}).to_list(length=len(emails) * 2)
+        users = await user_collection.find(ci_email_in_query(emails)).to_list(length=len(emails) * 2)
         user_map = {(u.get("email") or "").strip().lower(): u for u in users}
 
     all_items: List[ParticipantAttendanceItem] = []

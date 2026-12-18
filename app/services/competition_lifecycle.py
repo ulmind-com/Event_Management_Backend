@@ -19,6 +19,7 @@ from typing import Optional, Dict, Any, Tuple, List, Sequence
 from bson import ObjectId
 from fastapi import HTTPException
 import logging
+import re
 
 logger = logging.getLogger(__name__)
 
@@ -319,3 +320,16 @@ def assert_registration_allowed(
             detail=reason,
         )
     return status_info
+
+
+def ci_email_eq(email: str) -> Dict[str, Any]:
+    """Case-insensitive exact email filter for MongoDB queries."""
+    return {"$regex": f"^{re.escape(str(email or '').strip())}$", "$options": "i"}
+
+
+def ci_email_in_query(emails: Sequence[str], field: str = "email") -> Dict[str, Any]:
+    """Case-insensitive membership filter for MongoDB email lists."""
+    lowered = sorted({e.strip().lower() for e in emails if isinstance(e, str) and e.strip()})
+    if not lowered:
+        return {field: {"$in": []}}
+    return {"$expr": {"$in": [{"$toLower": {"$ifNull": [f"${field}", ""]}}, lowered]}}

@@ -114,7 +114,7 @@ class CompetitionStageService:
 
         audio_exts = (
             ".mp3", ".wav", ".wave", ".aac", ".ogg", ".oga", ".m4a", ".flac",
-            ".opus", ".amr", ".awb", ".wma", ".aiff", ".aif", ".caf", ".3gp",
+            ".opus", ".amr", ".awb", ".wma", ".aiff", ".aif", ".caf",
             ".weba", ".mka", "/audio/",
         )
         audio_keywords = ("audio", "song", "track", "music", "sound", "vocal", "bgm")
@@ -122,7 +122,7 @@ class CompetitionStageService:
             ".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".mpeg", ".mpg",
             ".mpe", ".mpv", ".m2v", ".mpeg4", ".qt", ".ts", ".mts", ".m2ts",
             ".flv", ".wmv", ".ogv", ".ogm", ".rmvb", ".rm", ".asf", ".divx",
-            ".f4v", ".mxf",
+            ".f4v", ".mxf", ".3gp", ".3gpp", ".3g2",
         )
         video_keywords = ("video", "dance", "performance", "clip", "reel")
         image_exts = (
@@ -150,19 +150,27 @@ class CompetitionStageService:
             lk = clean_label.lower()
 
             is_youtube = "youtube.com" in lu or "youtu.be" in lu
-            is_video_ext = any(lu_path.endswith(ext) or f"{ext}?" in lu for ext in video_exts)
-            is_audio_ext = any(lu_path.endswith(ext) or f"{ext}?" in lu for ext in audio_exts)
+            is_ambiguous_3gp = any(lu_path.endswith(ext) or f"{ext}?" in lu for ext in (".3gp", ".3gpp"))
+            has_video_kw = any(vkw in lk for vkw in video_keywords)
+            has_audio_kw = any(kw in lk for kw in audio_keywords)
+            is_3gp_audio = is_ambiguous_3gp and ((has_audio_kw and not has_video_kw) or "/audio/" in lu)
+
+            is_video_ext = (
+                any(lu_path.endswith(ext) or f"{ext}?" in lu for ext in video_exts)
+                and not is_3gp_audio
+            )
+            is_audio_ext = any(lu_path.endswith(ext) or f"{ext}?" in lu for ext in audio_exts) or is_3gp_audio
             is_image_ext = any(lu_path.endswith(ext) or f"{ext}?" in lu for ext in image_exts)
             is_doc_ext = any(lu_path.endswith(ext) or f"{ext}?" in lu for ext in doc_exts)
 
             is_audio = (not is_youtube) and (not is_video_ext) and (not is_image_ext) and (
                 is_audio_ext
-                or (any(kw in lk for kw in audio_keywords) and not any(vkw in lk for vkw in video_keywords))
+                or (has_audio_kw and not has_video_kw)
             )
             is_video = (not is_youtube) and (not is_audio) and (
                 is_video_ext
                 or "/video/upload/" in lu
-                or any(vkw in lk for vkw in video_keywords)
+                or has_video_kw
             )
             is_image = (not is_youtube) and (not is_audio) and (not is_video) and (not is_doc_ext) and (
                 is_image_ext or "/image/upload/" in lu or "image" in lk or "art" in lk or "photo" in lk or "picture" in lk

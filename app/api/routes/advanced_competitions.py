@@ -42,6 +42,7 @@ from app.core.profile_lifecycle import check_profile_completion, assert_dob_modi
 from app.services.competition_lifecycle import (
     assert_registration_allowed,
     evaluate_competition_registration_status,
+    ci_email_eq,
 )
 from app.services.competition_submission_config import enrich_competition_submission_config
 from app.services.competition_stage_service import CompetitionStageService
@@ -1013,21 +1014,26 @@ async def submit_files(
     if not user_email:
         raise HTTPException(status_code=401, detail="User email not found in session.")
 
-    # Verify confirmed registration (supports online paid, free, and confirmed cash-on-spot)
+    # Verify confirmed registration (supports online paid, free, and confirmed cash-on-spot; case-insensitive email)
+    reg_comp_variants: List[Any] = [str(comp_id)]
+    if ObjectId.is_valid(str(comp_id)):
+        reg_comp_variants.append(ObjectId(str(comp_id)))
     reg = await competition_registration_collection.find_one({
-        "competition_id": str(comp_id),
-        "user_email": user_email,
-        "$or": [
-            {"status": RegistrationStatus.CONFIRMED.value},
-            {"is_confirmed": True},
-            {"payment_status": {"$in": [PaymentStatus.PAID.value, PaymentStatus.NOT_REQUIRED.value]}},
+        "competition_id": {"$in": reg_comp_variants},
+        "$and": [
+            {"$or": [{"user_email": ci_email_eq(user_email)}, {"email": ci_email_eq(user_email)}]},
+            {"$or": [
+                {"status": RegistrationStatus.CONFIRMED.value},
+                {"is_confirmed": True},
+                {"payment_status": {"$in": [PaymentStatus.PAID.value, PaymentStatus.NOT_REQUIRED.value]}},
+            ]},
         ],
     })
     if not reg:
         legacy_reg = await registration_collection.find_one({
-            "activity_id": str(comp_id),
-            "email": user_email,
-            "status": "CONFIRMED"
+            "activity_id": {"$in": reg_comp_variants},
+            "email": ci_email_eq(user_email),
+            "status": "CONFIRMED",
         })
         if not legacy_reg:
             raise HTTPException(status_code=403, detail="Confirmed registration required to submit.")
@@ -1167,21 +1173,37 @@ async def submit_files(
         file_ext = os.path.splitext(filename_lower)[1]
         ct = (file_obj.content_type or "").split(";")[0].strip().lower()
 
-        is_audio_candidate = (
-            file_ext in ALLOWED_AUDIO_EXTENSIONS
-            or ct.startswith("audio/")
-            or ct == "application/ogg"
-            or (is_audio_field and not is_video_field)
-        )
         is_video_candidate = (
             file_ext in VIDEO_EXTENSIONS
             or ct.startswith("video/")
+        )
+        # Treat video-typed fields and video/* uploads (including .webm/.3gp/.3gpp videos) as video,
+        # NOT audio, unless the target field is explicitly an AUDIO field.
+        is_video_priority = (
+            (is_video_field and not is_dual_field)
+            or (ct.startswith("video/") and not is_audio_field)
+            or (
+                file_ext in {".webm", ".3gp", ".3gpp"}
+                and not is_audio_field
+                and not ct.startswith("audio/")
+                and (is_video_field or allow_video_upload or allow_video or allow_file)
+            )
+        )
+        is_audio_candidate = (
+            not is_video_priority
+            and (
+                file_ext in ALLOWED_AUDIO_EXTENSIONS
+                or ct.startswith("audio/")
+                or ct == "application/ogg"
+                or (is_audio_field and not is_video_field)
+            )
         )
         is_convertible_video_for_audio = is_audio_field and not is_video_field and is_video_candidate
         is_direct_video_upload = (
             not is_convertible_video_for_audio
             and (
-                file_ext in STRICT_VIDEO_EXTENSIONS
+                is_video_priority
+                or file_ext in STRICT_VIDEO_EXTENSIONS
                 or (file_ext in VIDEO_EXTENSIONS and not is_audio_candidate)
                 or (ct.startswith("video/") and not is_audio_candidate and not ct.startswith("video/ogg"))
                 or (is_video_field and not is_audio_candidate)

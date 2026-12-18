@@ -363,6 +363,7 @@ def enrich_competition_submission_config(comp: Dict[str, Any]) -> Dict[str, Any]
     if "submission_format_config" in comp and comp["submission_format_config"] is not None:
         cfg = comp["submission_format_config"]
         comp["allow_file_upload"] = comp.get("allow_file_upload", cfg.get("allow_file_upload", True))
+        comp["allow_image_upload"] = comp.get("allow_image_upload", cfg.get("allow_image_upload", False))
         comp["allow_video_link"] = comp.get("allow_video_link", cfg.get("allow_video_link", False))
         comp["allow_video_upload"] = comp.get("allow_video_upload", cfg.get("allow_video_upload", False))
         comp["allow_audio_upload"] = comp.get("allow_audio_upload", cfg.get("allow_audio_upload", False))
@@ -373,6 +374,7 @@ def enrich_competition_submission_config(comp: Dict[str, Any]) -> Dict[str, Any]
     try:
         normalized = normalize_submission_settings(temp, is_update=False)
         comp["allow_file_upload"] = normalized.get("allow_file_upload", True)
+        comp["allow_image_upload"] = normalized.get("allow_image_upload", comp.get("allow_image_upload", False))
         comp["allow_video_link"] = normalized.get("allow_video_link", False)
         comp["allow_video_upload"] = normalized.get("allow_video_upload", False)
         comp["allow_audio_upload"] = normalized.get("allow_audio_upload", False)
@@ -383,12 +385,14 @@ def enrich_competition_submission_config(comp: Dict[str, Any]) -> Dict[str, Any]
     except Exception:
         # Fallback safe defaults
         comp["allow_file_upload"] = comp.get("allow_file_upload", True)
+        comp["allow_image_upload"] = comp.get("allow_image_upload", False)
         comp["allow_video_link"] = comp.get("allow_video_link", False)
         comp["allow_video_upload"] = comp.get("allow_video_upload", False)
         comp["allow_audio_upload"] = comp.get("allow_audio_upload", False)
         comp["submission_formats"] = ["FILE"] if comp["allow_file_upload"] else []
         comp["submission_format_config"] = {
             "allow_file_upload": comp["allow_file_upload"],
+            "allow_image_upload": comp["allow_image_upload"],
             "allow_video_link": comp["allow_video_link"],
             "allow_video_upload": comp["allow_video_upload"],
             "allow_audio_upload": comp["allow_audio_upload"],

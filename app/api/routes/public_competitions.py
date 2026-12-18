@@ -12,7 +12,11 @@ from app.core.database import (
     user_collection,
 )
 from app.services.competition_stage_service import CompetitionStageService
-from app.services.competition_lifecycle import dedupe_id_variants
+from app.services.competition_lifecycle import (
+    dedupe_id_variants,
+    ci_email_eq as _ci_email_eq,
+    ci_email_in_query as _ci_email_in_query,
+)
 from app.services.competition_round_service import (
     CompetitionRoundService,
     is_public_leaderboard_enabled,
@@ -30,17 +34,6 @@ async def _get_optional_voter_email(authorization: Optional[str]) -> Optional[st
     if not payload or not payload.get("sub"):
         return None
     return str(payload["sub"]).strip().lower()
-
-
-def _ci_email_eq(email: str) -> Dict[str, Any]:
-    return {"$regex": f"^{re.escape(email.strip())}$", "$options": "i"}
-
-
-def _ci_email_in_query(emails: List[str], field: str = "email") -> Dict[str, Any]:
-    lowered = sorted({e.strip().lower() for e in emails if isinstance(e, str) and e.strip()})
-    if not lowered:
-        return {field: {"$in": []}}
-    return {"$expr": {"$in": [{"$toLower": {"$ifNull": [f"${field}", ""]}}, lowered]}}
 
 
 def _extract_pub_submission_media(sub: Optional[dict]) -> tuple[List[str], str]:

@@ -558,6 +558,60 @@ async def test_audit_patch_submission_flags_voting_round_and_case_insensitive_em
             # Round 1's 5 votes must NOT bleed into Round 2's audience_votes response!
             assert r_vote_r2.json()["round_number"] == 2
             assert r_vote_r2.json()["audience_votes"] == 1
+
+            # 4. Admin submissions list must also resolve mixed-case user record cleanly
+            r_adm_sub = await ac.get(f"/api/admin/advanced-competitions/{comp_id}/submissions", headers=admin_headers)
+            assert r_adm_sub.status_code == 200, r_adm_sub.text
+            assert r_adm_sub.json()["submissions"][0]["is_verified"] is True
+
+            # 5. Dance competition with allow_audio_upload=False MUST accept .webm & .3gp video uploads
+            await competition_registration_collection.insert_one({
+                "competition_id": str(comp_id),
+                "user_email": contestant_mixed.lower(),
+                "status": "CONFIRMED",
+                "payment_status": "PAID",
+                "category": "Dance",
+                "created_at": now,
+            })
+            webm_bytes = b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01\x42\xf7\x81\x01\x42\xf2\x81\x04webm" + b"\x00" * 64
+            threegp_bytes = b"\x00\x00\x00\x18ftyp3gp5\x00\x00\x02\x003gp5isom" + b"\x00" * 64
+
+            def _fake_v(file_bytes, folder="eventora/submissions/videos", filename=None):
+                return f"https://res.cloudinary.com/{settings.CLOUDINARY_CLOUD_NAME or 'mkbilzxz'}/video/upload/v1/eventora/submissions/videos/{filename}"
+
+            with patch("app.api.routes.advanced_competitions.upload_video", side_effect=_fake_v):
+                r_webm = await ac.post(
+                    f"/api/v1/competitions/{comp_id}/submissions",
+                    headers=c_headers_lower,
+                    data={"field_names": "video_file", "title": "WebM Dance"},
+                    files=[("files", ("dance_clip.webm", webm_bytes, "video/webm"))],
+                )
+                assert r_webm.status_code == 200, f"WEBM failed: {r_webm.text}"
+                assert r_webm.json()["media_type"] == "video"
+                assert r_webm.json()["video_url"].endswith("dance_clip.webm")
+
+                r_3gp = await ac.post(
+                    f"/api/v1/competitions/{comp_id}/submissions",
+                    headers=c_headers_lower,
+                    data={"field_names": "video_file", "title": "3GP Dance"},
+                    files=[("files", ("mobile_dance.3gp", threegp_bytes, "video/3gpp"))],
+                )
+                assert r_3gp.status_code == 200, f"3GP failed: {r_3gp.text}"
+                assert r_3gp.json()["media_type"] == "video"
+                assert r_3gp.json()["video_url"].endswith("mobile_dance.3gp")
+
+            # 6. Verify enrich_competition_submission_config hydrates allow_image_upload
+            from app.services.competition_submission_config import enrich_competition_submission_config
+            hydrated = enrich_competition_submission_config({
+                "submission_format_config": {
+                    "allow_file_upload": False,
+                    "allow_image_upload": True,
+                    "allow_video_link": False,
+                    "allow_video_upload": False,
+                    "allow_audio_upload": False,
+                }
+            })
+            assert hydrated["allow_image_upload"] is True
     finally:
         if comp_id and ObjectId.is_valid(str(comp_id)):
             await competition_collection.delete_one({"_id": ObjectId(str(comp_id))})

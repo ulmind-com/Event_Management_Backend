@@ -15,7 +15,10 @@ from contextlib import suppress
 import logging
 import os
 import re
-import resource
+try:
+    import resource
+except ImportError:
+    resource = None  # Windows does not ship POSIX resource module
 import sys
 import threading
 import time
@@ -104,6 +107,8 @@ def _read_process_memory_bytes() -> int:
                 return rss_pages * page_size
     except OSError:
         pass
+    if resource is None:
+        return 0
     usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     # macOS reports ru_maxrss in bytes; Linux reports KiB.
     return int(usage if sys.platform == "darwin" else usage * 1024)

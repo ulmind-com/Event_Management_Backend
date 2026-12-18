@@ -1074,14 +1074,49 @@
           "activities"
         ],
         "summary": "Get Events By Category",
-        "description": "Public API: returns all published events grouped by category.",
+        "description": "Public API: returns published events grouped by category with pagination and caching.",
         "operationId": "get_events_by_category_api_activities_events_by_category_get",
+        "parameters": [
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -1177,8 +1212,118 @@
           "activities"
         ],
         "summary": "Get Event Booked Seats",
-        "description": "Returns the real-time set of occupied/booked seats for an event so\nthe BookMyShow-style visual seating arena disables them.",
+        "description": "Returns the real-time set of occupied/booked/held seats for an event so\nthe BookMyShow-style visual seating arena disables them for concurrent users.\nIf hold_token is supplied, seats held by that caller are excluded so the caller\ncan see and manage their own selected seats.",
         "operationId": "get_event_booked_seats_api_activities_events__event_id__booked_seats_get",
+        "parameters": [
+          {
+            "name": "event_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Event Id"
+            }
+          },
+          {
+            "name": "hold_token",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Hold Token"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/activities/events/{event_id}/booked-by": {
+      "get": {
+        "tags": [
+          "activities"
+        ],
+        "summary": "Get Event Booked By",
+        "description": "Social proof for an event page: how many people have a confirmed booking,\nand the most recent few by first name + profile photo only (no emails,\nsurnames or contact details leave the server).",
+        "operationId": "get_event_booked_by_api_activities_events__event_id__booked_by_get",
+        "parameters": [
+          {
+            "name": "event_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Event Id"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 8,
+              "minimum": 1,
+              "default": 3,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/activities/events/{event_id}/hold-seats": {
+      "post": {
+        "tags": [
+          "activities"
+        ],
+        "summary": "Hold Event Seats",
+        "description": "BookMyShow-style temporary seat reservation.\nHolds selected seats for 5 minutes (300 seconds) to prevent double-booking.",
+        "operationId": "hold_event_seats_api_activities_events__event_id__hold_seats_post",
         "parameters": [
           {
             "name": "event_id",
@@ -1190,6 +1335,67 @@
             }
           }
         ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SeatHoldRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/activities/events/{event_id}/release-seats": {
+      "post": {
+        "tags": [
+          "activities"
+        ],
+        "summary": "Release Event Seats",
+        "description": "Releases held seats for a given hold_token.",
+        "operationId": "release_event_seats_api_activities_events__event_id__release_seats_post",
+        "parameters": [
+          {
+            "name": "event_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Event Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SeatReleaseRequest"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -1325,14 +1531,49 @@
           "activities"
         ],
         "summary": "Get Competitions By Category",
-        "description": "Public API: returns all published competitions grouped by category for the competition section.",
+        "description": "Public API: returns published competitions grouped by category with pagination and caching.",
         "operationId": "get_competitions_by_category_api_activities_competitions_by_category_get",
+        "parameters": [
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -1864,6 +2105,36 @@
         ],
         "summary": "Get My Bookings",
         "operationId": "get_my_bookings_api_bookings_my_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -1872,13 +2143,64 @@
                 "schema": {}
               }
             }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           }
-        },
+        }
+      }
+    },
+    "/api/bookings/{booking_id}/cancel-pending": {
+      "post": {
+        "tags": [
+          "bookings"
+        ],
+        "summary": "Cancel Pending Online Booking",
+        "description": "Safely releases a PENDING online Razorpay booking when the user closes or\nabandons checkout before completing payment. Queries Razorpay first so a\nsimultaneously captured payment is confirmed rather than cancelled.",
+        "operationId": "cancel_pending_online_booking_api_bookings__booking_id__cancel_pending_post",
         "security": [
           {
             "HTTPBearer": []
           }
-        ]
+        ],
+        "parameters": [
+          {
+            "name": "booking_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Booking Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/bookings/{booking_id}/cancel": {
@@ -1933,6 +2255,36 @@
         ],
         "summary": "Get My Tickets",
         "operationId": "get_my_tickets_api_bookings_my_tickets_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -1941,13 +2293,18 @@
                 "schema": {}
               }
             }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ]
+        }
       }
     },
     "/api/bookings/tickets/{ticket_ref}/qr": {
@@ -1957,6 +2314,52 @@
         ],
         "summary": "Get Ticket Qr",
         "operationId": "get_ticket_qr_api_bookings_tickets__ticket_ref__qr_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "ticket_ref",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Ticket Ref"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/bookings/tickets/{ticket_ref}/google-wallet": {
+      "get": {
+        "tags": [
+          "bookings"
+        ],
+        "summary": "Google Wallet Save Link",
+        "description": "Signed 'Add to Google Wallet' link for the caller's own ticket.",
+        "operationId": "google_wallet_save_link_api_bookings_tickets__ticket_ref__google_wallet_get",
         "security": [
           {
             "HTTPBearer": []
@@ -2329,7 +2732,7 @@
           "payments"
         ],
         "summary": "Verify Payment Mock",
-        "description": "Mock endpoint to simulate a payment gateway webhook or client-side verify.\nMaintained for test environment compatibility.",
+        "description": "Mock endpoint to simulate a payment gateway webhook or client-side verify.\nBlocked in live production environments.",
         "operationId": "verify_payment_mock_api_payments_verify_mock__booking_id__post",
         "security": [
           {
@@ -5149,6 +5552,36 @@
         ],
         "summary": "Get My Certificates",
         "operationId": "get_my_certificates_api_rewards_certificates_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -5157,13 +5590,18 @@
                 "schema": {}
               }
             }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ]
+        }
       }
     },
     "/api/rewards/coins": {
@@ -5174,6 +5612,36 @@
         "summary": "Get My Coins",
         "description": "Coins query integrated with wallet service and immutable coin ledger.",
         "operationId": "get_my_coins_api_rewards_coins_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -5182,13 +5650,18 @@
                 "schema": {}
               }
             }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ]
+        }
       }
     },
     "/api/rewards/referral/validate": {
@@ -5397,6 +5870,36 @@
         "summary": "Get My Reward Lots",
         "description": "Returns individual unexpired reward lots with credited and expiry dates.",
         "operationId": "get_my_reward_lots_api_rewards_lots_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -5405,13 +5908,18 @@
                 "schema": {}
               }
             }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ]
+        }
       }
     },
     "/api/rewards/calculate-discount": {
@@ -6443,14 +6951,49 @@
           "advanced-competitions"
         ],
         "summary": "Get Competitions Grouped By Category",
-        "description": "Returns all published competitions grouped by category.",
+        "description": "Returns published competitions grouped by category with pagination and caching.",
         "operationId": "get_competitions_grouped_by_category_api_v1_competitions_by_category_get",
+        "parameters": [
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -7570,6 +8113,135 @@
             }
           }
         }
+      },
+      "get": {
+        "tags": [
+          "public-competitions"
+        ],
+        "summary": "Get Public Competition Submissions",
+        "description": "Public Website Endpoint:\nReturns submitted artworks / pictures for a competition ONLY after admin publishes them,\nalong with live audience vote counts and whether the current logged-in user has voted.",
+        "operationId": "get_public_competition_submissions_api_v1_competitions__comp_id__submissions_get",
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Category"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Search"
+            }
+          },
+          {
+            "name": "sort_by",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Sort order: 'votes', 'recent', or 'name'",
+              "default": "votes",
+              "title": "Sort By"
+            },
+            "description": "Sort order: 'votes', 'recent', or 'name'"
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/competitions/{comp_id}/verify-payment": {
@@ -8467,7 +9139,7 @@
           "judge-competitions"
         ],
         "summary": "Submit Score",
-        "description": "Submits final official scores.\nSTRICT ENFORCEMENT: A participant can only be scored once per judge in a competition.\nSubsequent scoring attempts for the same participant are strictly rejected.",
+        "description": "Submits final official scores.\nSTRICT ENFORCEMENT: A participant can only be scored once per judge in a competition.\nSubsequent scoring attempts for the same participant are strictly rejected.\nSupports both uploaded `competition_submissions._id` and live/offline `competition_registrations._id`.",
         "operationId": "submit_score_api_judge_submissions__submission_id__scores_post",
         "security": [
           {
@@ -11284,6 +11956,36 @@
         ],
         "summary": "List Live Events",
         "operationId": "list_live_events_api_admin_live_events_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -11292,13 +11994,18 @@
                 "schema": {}
               }
             }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ]
+        }
       },
       "post": {
         "tags": [
@@ -11307,15 +12014,20 @@
         ],
         "summary": "Create Live Event",
         "operationId": "create_live_event_api_admin_live_events_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/LiveEventCreate"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -11336,12 +12048,7 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ]
+        }
       }
     },
     "/api/admin/live-events/{le_id}": {
@@ -11575,6 +12282,36 @@
         ],
         "summary": "List Banners",
         "operationId": "list_banners_api_admin_banners_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -11583,13 +12320,18 @@
                 "schema": {}
               }
             }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ]
+        }
       },
       "post": {
         "tags": [
@@ -11598,15 +12340,20 @@
         ],
         "summary": "Create Banner",
         "operationId": "create_banner_api_admin_banners_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/BannerCreate"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -11627,12 +12374,7 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ]
+        }
       }
     },
     "/api/admin/banners/{banner_id}": {
@@ -11799,6 +12541,36 @@
         ],
         "summary": "List Testimonials",
         "operationId": "list_testimonials_api_admin_testimonials_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -11807,13 +12579,18 @@
                 "schema": {}
               }
             }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ]
+        }
       },
       "post": {
         "tags": [
@@ -11822,15 +12599,20 @@
         ],
         "summary": "Create Testimonial",
         "operationId": "create_testimonial_api_admin_testimonials_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/TestimonialCreate"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -11851,12 +12633,7 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ]
+        }
       }
     },
     "/api/admin/testimonials/{tid}": {
@@ -12099,6 +12876,29 @@
                 }
               ],
               "title": "Event Id"
+            }
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
             }
           }
         ],
@@ -15145,8 +15945,38 @@
           "admin-courses"
         ],
         "summary": "List Courses",
-        "description": "List all courses.",
+        "description": "List courses with pagination.",
         "operationId": "list_courses_api_admin_courses__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -15155,13 +15985,18 @@
                 "schema": {}
               }
             }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ]
+        }
       },
       "post": {
         "tags": [
@@ -15170,15 +16005,20 @@
         "summary": "Create Course",
         "description": "Create a new course.",
         "operationId": "create_course_api_admin_courses__post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/CourseCreate"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -15199,12 +16039,7 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ]
+        }
       }
     },
     "/api/admin/courses/{cid}": {
@@ -15410,7 +16245,7 @@
           "admin-courses"
         ],
         "summary": "List Course Registrations",
-        "description": "View registered candidates for a specific course.",
+        "description": "View registered candidates for a specific course with pagination.",
         "operationId": "list_course_registrations_api_admin_courses__cid__registrations_get",
         "security": [
           {
@@ -15441,6 +16276,29 @@
                 }
               ],
               "title": "Status"
+            }
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
             }
           }
         ],
@@ -15562,8 +16420,38 @@
           "admin-workshops"
         ],
         "summary": "List Workshops",
-        "description": "List all workshops.",
+        "description": "List workshops with pagination.",
         "operationId": "list_workshops_api_admin_workshops__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -15572,13 +16460,18 @@
                 "schema": {}
               }
             }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ]
+        }
       },
       "post": {
         "tags": [
@@ -15587,15 +16480,20 @@
         "summary": "Create Workshop",
         "description": "Create a new workshop.",
         "operationId": "create_workshop_api_admin_workshops__post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/CourseCreate"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -15616,12 +16514,7 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ]
+        }
       }
     },
     "/api/admin/workshops/{cid}": {
@@ -15858,6 +16751,29 @@
               ],
               "title": "Status"
             }
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
           }
         ],
         "responses": {
@@ -16033,6 +16949,29 @@
               ],
               "title": "Is Verified"
             }
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
           }
         ],
         "responses": {
@@ -16111,6 +17050,36 @@
         "summary": "List Deleted Users",
         "description": "List users currently in the recycle bin.",
         "operationId": "list_deleted_users_api_admin_users_recycle_bin_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -16119,13 +17088,18 @@
                 "schema": {}
               }
             }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ]
+        }
       }
     },
     "/api/admin/users/recycle-bin/{user_id}/restore": {
@@ -18053,7 +19027,7 @@
           "admin-certificates"
         ],
         "summary": "List Competition Certificates",
-        "description": "Lists all certificates issued for a specific competition.",
+        "description": "Lists certificates issued for a specific competition with pagination.",
         "operationId": "list_competition_certificates_api_admin_competitions__comp_id__certificates_get",
         "security": [
           {
@@ -18084,6 +19058,29 @@
                 }
               ],
               "title": "Cert Type"
+            }
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
             }
           }
         ],
@@ -19403,29 +20400,6 @@
       }
     },
     "/api/admin/advanced-competitions/": {
-      "get": {
-        "tags": [
-          "admin-advanced-competitions"
-        ],
-        "summary": "List Competitions",
-        "description": "List all competitions for Admin.",
-        "operationId": "list_competitions_api_admin_advanced_competitions__get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ]
-      },
       "post": {
         "tags": [
           "admin-advanced-competitions"
@@ -19433,15 +20407,20 @@
         "summary": "Create Competition",
         "description": "Creates a new advanced competition with rules, criteria, dynamic fields, and card/banner images.",
         "operationId": "create_competition_api_admin_advanced_competitions__post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/CompetitionCreateReq"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -19462,12 +20441,65 @@
               }
             }
           }
-        },
+        }
+      },
+      "get": {
+        "tags": [
+          "admin-advanced-competitions"
+        ],
+        "summary": "List Competitions",
+        "description": "List competitions for Admin with pagination.",
+        "operationId": "list_competitions_api_admin_advanced_competitions__get",
         "security": [
           {
             "HTTPBearer": []
           }
-        ]
+        ],
+        "parameters": [
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/admin/advanced-competitions/with-media": {
@@ -20178,7 +21210,7 @@
           "admin-advanced-competitions"
         ],
         "summary": "Recalculate Rankings",
-        "description": "Aggregates scores and updates the leaderboard.",
+        "description": "Aggregates judge scores and/or audience votes and updates the leaderboard.",
         "operationId": "recalculate_rankings_api_admin_advanced_competitions__comp_id__recalculate_rankings_post",
         "security": [
           {
@@ -20270,7 +21302,7 @@
           "admin-advanced-competitions"
         ],
         "summary": "Approve Results",
-        "description": "Recalculates the leaderboard from locked scores, generates leaderboard entries,\nand approves the official result snapshot.",
+        "description": "Recalculates the leaderboard from locked judge scores and/or audience votes,\ngenerates leaderboard entries, and approves the official result snapshot.\nSupports both judge-scored competitions and vote-only competitions (judging OFF).",
         "operationId": "approve_results_api_admin_advanced_competitions__comp_id__results_approve_post",
         "security": [
           {
@@ -20892,6 +21924,51 @@
         }
       }
     },
+    "/api/admin/advanced-competitions/{comp_id}/voting/open": {
+      "post": {
+        "tags": [
+          "admin-advanced-competitions"
+        ],
+        "summary": "Open Audience Voting",
+        "operationId": "open_audience_voting_api_admin_advanced_competitions__comp_id__voting_open_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/advanced-competitions/{comp_id}/voting/close": {
       "post": {
         "tags": [
@@ -20899,6 +21976,51 @@
         ],
         "summary": "Close Audience Voting",
         "operationId": "close_audience_voting_api_admin_advanced_competitions__comp_id__voting_close_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/advanced-competitions/{comp_id}/judging/open": {
+      "post": {
+        "tags": [
+          "admin-advanced-competitions"
+        ],
+        "summary": "Open Judge Scoring",
+        "operationId": "open_judge_scoring_api_admin_advanced_competitions__comp_id__judging_open_post",
         "security": [
           {
             "HTTPBearer": []
@@ -20988,7 +22110,7 @@
           "admin-advanced-competitions"
         ],
         "summary": "Start Finalization",
-        "description": "Validates if phases are closed, generates the immutable final ranking snapshot.",
+        "description": "Validates if enabled phases are closed, generates the immutable final ranking snapshot.",
         "operationId": "start_finalization_api_admin_advanced_competitions__comp_id__finalization_start_post",
         "security": [
           {
@@ -21241,6 +22363,645 @@
         }
       }
     },
+    "/api/admin/advanced-competitions/{comp_id}/submissions": {
+      "get": {
+        "tags": [
+          "admin-advanced-competitions"
+        ],
+        "summary": "List Competition Submissions Admin",
+        "description": "Admin inspects how many candidates participated and views all uploaded artwork/entry pictures\nalong with participant metadata, live vote counts, and publish status.",
+        "operationId": "list_competition_submissions_admin_api_admin_advanced_competitions__comp_id__submissions_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Category"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by status: SUBMITTED, APPROVED, REJECTED",
+              "title": "Status"
+            },
+            "description": "Filter by status: SUBMITTED, APPROVED, REJECTED"
+          },
+          {
+            "name": "published_only",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by public voting visibility",
+              "title": "Published Only"
+            },
+            "description": "Filter by public voting visibility"
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Search"
+            }
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/advanced-competitions/{comp_id}/submissions/publish": {
+      "post": {
+        "tags": [
+          "admin-advanced-competitions"
+        ],
+        "summary": "Publish Competition Submissions",
+        "description": "Admin publishes submitted artworks/pictures so normal website users can view them and vote.\n- If submission_ids is provided, publishes those specific entries.\n- Otherwise, publishes all valid (SUBMITTED / APPROVED) submissions in the competition.\n- Automatically ensures competition & audience voting can be opened if requested.",
+        "operationId": "publish_competition_submissions_api_admin_advanced_competitions__comp_id__submissions_publish_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SubmissionPublishReq"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Req"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/advanced-competitions/{comp_id}/submissions/unpublish": {
+      "post": {
+        "tags": [
+          "admin-advanced-competitions"
+        ],
+        "summary": "Unpublish Competition Submissions",
+        "description": "Unpublishes specific submissions or the entire public submissions gallery.",
+        "operationId": "unpublish_competition_submissions_api_admin_advanced_competitions__comp_id__submissions_unpublish_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_unpublish_competition_submissions_api_admin_advanced_competitions__comp_id__submissions_unpublish_post"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/advanced-competitions/{comp_id}/submissions/{submission_id}/status": {
+      "post": {
+        "tags": [
+          "admin-advanced-competitions"
+        ],
+        "summary": "Update Single Submission Status",
+        "description": "Admin approves, publishes, or rejects an individual candidate's submission.",
+        "operationId": "update_single_submission_status_api_admin_advanced_competitions__comp_id__submissions__submission_id__status_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          },
+          {
+            "name": "submission_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Submission Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmissionStatusUpdateReq"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "admin-advanced-competitions"
+        ],
+        "summary": "Update Single Submission Status",
+        "description": "Admin approves, publishes, or rejects an individual candidate's submission.",
+        "operationId": "update_single_submission_status_api_admin_advanced_competitions__comp_id__submissions__submission_id__status_patch",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          },
+          {
+            "name": "submission_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Submission Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmissionStatusUpdateReq"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/advanced-competitions/{comp_id}/submissions/{submission_id}/publish": {
+      "post": {
+        "tags": [
+          "admin-advanced-competitions"
+        ],
+        "summary": "Publish Single Submission",
+        "description": "Shortcut endpoint to approve & publish a single submission for public voting.",
+        "operationId": "publish_single_submission_api_admin_advanced_competitions__comp_id__submissions__submission_id__publish_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          },
+          {
+            "name": "submission_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Submission Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/advanced-competitions/{comp_id}/submissions/{submission_id}/reject": {
+      "post": {
+        "tags": [
+          "admin-advanced-competitions"
+        ],
+        "summary": "Reject Single Submission",
+        "description": "Shortcut endpoint to reject and hide a single submission from public voting.",
+        "operationId": "reject_single_submission_api_admin_advanced_competitions__comp_id__submissions__submission_id__reject_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          },
+          {
+            "name": "submission_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Submission Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_reject_single_submission_api_admin_advanced_competitions__comp_id__submissions__submission_id__reject_post"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/advanced-competitions/{comp_id}/results/finalize-by-votes": {
+      "post": {
+        "tags": [
+          "admin-advanced-competitions"
+        ],
+        "summary": "Finalize Competition By Votes",
+        "description": "Production-ready Vote-Only Finalization & Winner Selection (when Judging is OFF).\n- Optionally closes audience voting.\n- Computes authoritative ranking strictly on audience vote tallies.\n- Saves approved/published result snapshot & leaderboard entries.\n- Selects top N winners (overall & per-category).",
+        "operationId": "finalize_competition_by_votes_api_admin_advanced_competitions__comp_id__results_finalize_by_votes_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/FinalizeByVotesReq"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Req"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/advanced-competitions/{comp_id}/winners": {
+      "get": {
+        "tags": [
+          "admin-advanced-competitions"
+        ],
+        "summary": "Get Competition Winners Admin",
+        "description": "Admin endpoint to preview or inspect current top winners (by votes or combined ranking).",
+        "operationId": "get_competition_winners_admin_api_admin_advanced_competitions__comp_id__winners_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          },
+          {
+            "name": "top_n",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 50,
+              "minimum": 1,
+              "default": 3,
+              "title": "Top N"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Category"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/advanced-competitions/{comp_id}/participants/{reg_id}/confirm-cash": {
       "patch": {
         "tags": [
@@ -21434,6 +23195,224 @@
             "schema": {
               "type": "string",
               "title": "Reg Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/advanced-competitions/{comp_id}/participants/{reg_id}/upload-music": {
+      "patch": {
+        "tags": [
+          "admin-advanced-competitions"
+        ],
+        "summary": "Admin Upload Participant Music",
+        "description": "Super Admin endpoint: Uploads or replaces an individual participant's music/audio track\nfor a competition (e.g. audio received via WhatsApp after Cash/skipped upload).\nAutomatically validates and transcodes WhatsApp/phone audio formats to playable MP3.",
+        "operationId": "admin_upload_participant_music_api_admin_advanced_competitions__comp_id__participants__reg_id__upload_music_patch",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          },
+          {
+            "name": "reg_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Reg Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_admin_upload_participant_music_api_admin_advanced_competitions__comp_id__participants__reg_id__upload_music_patch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "admin-advanced-competitions"
+        ],
+        "summary": "Admin Upload Participant Music",
+        "description": "Super Admin endpoint: Uploads or replaces an individual participant's music/audio track\nfor a competition (e.g. audio received via WhatsApp after Cash/skipped upload).\nAutomatically validates and transcodes WhatsApp/phone audio formats to playable MP3.",
+        "operationId": "admin_upload_participant_music_api_admin_advanced_competitions__comp_id__participants__reg_id__upload_music_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          },
+          {
+            "name": "reg_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Reg Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_admin_upload_participant_music_api_admin_advanced_competitions__comp_id__participants__reg_id__upload_music_post"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/advanced-competitions/{comp_id}/delete-all-music": {
+      "post": {
+        "tags": [
+          "admin-advanced-competitions"
+        ],
+        "summary": "Admin Delete All Competition Music",
+        "description": "Delete all uploaded music/audio tracks for every participant in a competition\n(database audio references and Cloudinary audio assets) while keeping all users,\nregistrations, attendance, payments, scores, votes, and non-audio submissions intact.",
+        "operationId": "admin_delete_all_competition_music_api_admin_advanced_competitions__comp_id__delete_all_music_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "admin-advanced-competitions"
+        ],
+        "summary": "Admin Delete All Competition Music",
+        "description": "Delete all uploaded music/audio tracks for every participant in a competition\n(database audio references and Cloudinary audio assets) while keeping all users,\nregistrations, attendance, payments, scores, votes, and non-audio submissions intact.",
+        "operationId": "admin_delete_all_competition_music_api_admin_advanced_competitions__comp_id__delete_all_music_delete",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
             }
           }
         ],
@@ -22430,14 +24409,39 @@
         }
       }
     },
-    "/api/admin/judges/": {
-      "get": {
+    "/api/admin/advanced-competitions/{comp_id}/participants/{reg_id}": {
+      "delete": {
         "tags": [
-          "admin-judges"
+          "admin-advanced-competitions"
         ],
-        "summary": "List Judges",
-        "description": "List all judges enriched with their competition assignment count.",
-        "operationId": "list_judges_api_admin_judges__get",
+        "summary": "Remove Competition Participant",
+        "description": "Removes a single participant registration and all of their associated competition data\n(submissions, judge scores, draft scores, feedback, audience votes, leaderboard rows, certificates)\nand recalculates the competition participant count.",
+        "operationId": "remove_competition_participant_api_admin_advanced_competitions__comp_id__participants__reg_id__delete",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          },
+          {
+            "name": "reg_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Reg Id"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -22446,30 +24450,55 @@
                 "schema": {}
               }
             }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           }
-        },
+        }
+      }
+    },
+    "/api/admin/advanced-competitions/{comp_id}/reset-data": {
+      "post": {
+        "tags": [
+          "admin-advanced-competitions"
+        ],
+        "summary": "Reset Competition Data",
+        "description": "Cleans leaderboard entries, audience votes, judge scores, draft scores, feedback, stage state,\nand optionally all participant registrations for a competition while keeping competition settings intact.",
+        "operationId": "reset_competition_data_api_admin_advanced_competitions__comp_id__reset_data_post",
         "security": [
           {
             "HTTPBearer": []
           }
-        ]
-      },
-      "post": {
-        "tags": [
-          "admin-judges"
         ],
-        "summary": "Create Judge",
-        "description": "Creates a new judge and stores them in the users collection with role JUDGE, sending welcome email.",
-        "operationId": "create_judge_api_admin_judges__post",
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/JudgeCreateReq"
+                "$ref": "#/components/schemas/CompetitionResetReq",
+                "default": {
+                  "clear_registrations": true
+                }
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -22490,12 +24519,115 @@
               }
             }
           }
-        },
+        }
+      }
+    },
+    "/api/admin/judges/": {
+      "post": {
+        "tags": [
+          "admin-judges"
+        ],
+        "summary": "Create Judge",
+        "description": "Creates a new judge and stores them in the users collection with role JUDGE, sending welcome email.",
+        "operationId": "create_judge_api_admin_judges__post",
         "security": [
           {
             "HTTPBearer": []
           }
-        ]
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JudgeCreateReq"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "tags": [
+          "admin-judges"
+        ],
+        "summary": "List Judges",
+        "description": "List all judges newest-first, enriched with their competition assignment count.",
+        "operationId": "list_judges_api_admin_judges__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 2000,
+              "minimum": 1,
+              "default": 500,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Search"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/admin/judges/{email}/assignments": {
@@ -22882,8 +25014,38 @@
           "admin-volunteers"
         ],
         "summary": "List Volunteers",
-        "description": "List all registered volunteers in the system with check-in and cash collection metrics.",
+        "description": "List registered volunteers with paginated batch check-in and cash metrics.",
         "operationId": "list_volunteers_api_admin_volunteers__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -22892,13 +25054,18 @@
                 "schema": {}
               }
             }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ]
+        }
       },
       "post": {
         "tags": [
@@ -22907,15 +25074,20 @@
         "summary": "Add Volunteer",
         "description": "Add or upgrade a volunteer, generate secure credentials and send invitation.",
         "operationId": "add_volunteer_api_admin_volunteers__post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/VolunteerCreateReq"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -22936,12 +25108,7 @@
               }
             }
           }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ]
+        }
       }
     },
     "/api/admin/volunteers/{email}/checkins": {
@@ -24944,12 +27111,47 @@
         ],
         "summary": "Get Public Banners",
         "operationId": "get_public_banners_api_v1_banners_get",
+        "parameters": [
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 30,
+              "title": "Limit"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -24964,12 +27166,47 @@
         ],
         "summary": "Get Public Testimonials",
         "operationId": "get_public_testimonials_api_v1_testimonials_get",
+        "parameters": [
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 20,
+              "title": "Limit"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -25088,12 +27325,47 @@
         ],
         "summary": "Get Public Contest Promotions",
         "operationId": "get_public_contest_promotions_api_v1_contest_promotions_get",
+        "parameters": [
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 10,
+              "title": "Limit"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -25148,12 +27420,47 @@
         ],
         "summary": "Get Public Links",
         "operationId": "get_public_links_api_v1_important_links_get",
+        "parameters": [
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -25614,12 +27921,47 @@
         ],
         "summary": "Get Public Banners",
         "operationId": "get_public_banners_api_public_banners_get",
+        "parameters": [
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 30,
+              "title": "Limit"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -25634,12 +27976,47 @@
         ],
         "summary": "Get Public Testimonials",
         "operationId": "get_public_testimonials_api_public_testimonials_get",
+        "parameters": [
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 20,
+              "title": "Limit"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -25758,12 +28135,47 @@
         ],
         "summary": "Get Public Contest Promotions",
         "operationId": "get_public_contest_promotions_api_public_contest_promotions_get",
+        "parameters": [
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 10,
+              "title": "Limit"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -25818,12 +28230,47 @@
         ],
         "summary": "Get Public Links",
         "operationId": "get_public_links_api_public_important_links_get",
+        "parameters": [
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -26073,6 +28520,35 @@
               ],
               "title": "Category"
             }
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 500,
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
           }
         ],
         "responses": {
@@ -26129,6 +28605,35 @@
                 }
               ],
               "title": "Category"
+            }
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 500,
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
             }
           }
         ],
@@ -26211,6 +28716,468 @@
         }
       }
     },
+    "/api/v1/competitions/{comp_id}/winners": {
+      "get": {
+        "tags": [
+          "public-competitions"
+        ],
+        "summary": "Public Winners",
+        "description": "Public API: Returns published winners (ranked strictly by votes if judging is OFF, or combined score).",
+        "operationId": "public_winners_api_v1_competitions__comp_id__winners_get",
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          },
+          {
+            "name": "top_n",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 50,
+              "minimum": 1,
+              "default": 3,
+              "title": "Top N"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Category"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/competitions/{comp_id}/contestants": {
+      "get": {
+        "tags": [
+          "public-competitions"
+        ],
+        "summary": "Get Public Competition Submissions",
+        "description": "Public Website Endpoint:\nReturns submitted artworks / pictures for a competition ONLY after admin publishes them,\nalong with live audience vote counts and whether the current logged-in user has voted.",
+        "operationId": "get_public_competition_submissions_api_v1_competitions__comp_id__contestants_get",
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Category"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Search"
+            }
+          },
+          {
+            "name": "sort_by",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Sort order: 'votes', 'recent', or 'name'",
+              "default": "votes",
+              "title": "Sort By"
+            },
+            "description": "Sort order: 'votes', 'recent', or 'name'"
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/competitions/{comp_id}/voting-entries": {
+      "get": {
+        "tags": [
+          "public-competitions"
+        ],
+        "summary": "Get Public Competition Submissions",
+        "description": "Public Website Endpoint:\nReturns submitted artworks / pictures for a competition ONLY after admin publishes them,\nalong with live audience vote counts and whether the current logged-in user has voted.",
+        "operationId": "get_public_competition_submissions_api_v1_competitions__comp_id__voting_entries_get",
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Category"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Search"
+            }
+          },
+          {
+            "name": "sort_by",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Sort order: 'votes', 'recent', or 'name'",
+              "default": "votes",
+              "title": "Sort By"
+            },
+            "description": "Sort order: 'votes', 'recent', or 'name'"
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/competitions/{comp_id}/gallery": {
+      "get": {
+        "tags": [
+          "public-competitions"
+        ],
+        "summary": "Get Public Competition Submissions",
+        "description": "Public Website Endpoint:\nReturns submitted artworks / pictures for a competition ONLY after admin publishes them,\nalong with live audience vote counts and whether the current logged-in user has voted.",
+        "operationId": "get_public_competition_submissions_api_v1_competitions__comp_id__gallery_get",
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Category"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Search"
+            }
+          },
+          {
+            "name": "sort_by",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Sort order: 'votes', 'recent', or 'name'",
+              "default": "votes",
+              "title": "Sort By"
+            },
+            "description": "Sort order: 'votes', 'recent', or 'name'"
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/competitions/{comp_id}/contestants/{submission_id}/feedbacks": {
       "get": {
         "tags": [
@@ -26236,6 +29203,29 @@
             "schema": {
               "type": "string",
               "title": "Submission Id"
+            }
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
             }
           }
         ],
@@ -26389,7 +29379,7 @@
           "public-competitions"
         ],
         "summary": "Get Public Round Leaderboard",
-        "description": "Public API: Returns the independent official or provisional leaderboard for a specific round (1st, 2nd, 3rd place).",
+        "description": "Public API: Returns the independent official or provisional leaderboard for a specific round (1st, 2nd, 3rd place),\nwith high-speed in-memory caching and optional pagination.",
         "operationId": "get_public_round_leaderboard_api_v1_competitions__comp_id__rounds__round_number__leaderboard_get",
         "parameters": [
           {
@@ -26425,6 +29415,45 @@
               ],
               "title": "Category"
             }
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 500,
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "include_categories",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Include Categories"
+            }
           }
         ],
         "responses": {
@@ -26455,7 +29484,7 @@
           "public-competitions"
         ],
         "summary": "Get Public Round Contestants",
-        "description": "Public API: Returns the list of qualified contestants for a specific round.",
+        "description": "Public API: Returns the list of qualified contestants for a specific round with optional pagination.",
         "operationId": "get_public_round_contestants_api_v1_competitions__comp_id__rounds__round_number__contestants_get",
         "parameters": [
           {
@@ -26491,6 +29520,35 @@
               ],
               "title": "Category"
             }
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 500,
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
           }
         ],
         "responses": {
@@ -26521,7 +29579,7 @@
           "public-competitions"
         ],
         "summary": "Provisional Leaderboard",
-        "description": "Returns the real-time provisional leaderboard calculated by the ranking service, supporting round and category filtering with high-speed in-memory caching.",
+        "description": "Returns the real-time provisional leaderboard calculated by the ranking service, supporting round, category, and pagination with high-speed in-memory caching.",
         "operationId": "provisional_leaderboard_api_v1_competitions__comp_id__leaderboard_get",
         "parameters": [
           {
@@ -26563,6 +29621,45 @@
                 }
               ],
               "title": "Round Number"
+            }
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 500,
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "include_categories",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Include Categories"
             }
           }
         ],
@@ -26703,6 +29800,35 @@
               ],
               "title": "Category"
             }
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 500,
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
           }
         ],
         "responses": {
@@ -26759,6 +29885,35 @@
                 }
               ],
               "title": "Category"
+            }
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 500,
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
             }
           }
         ],
@@ -26841,6 +29996,599 @@
         }
       }
     },
+    "/api/public/competitions/{comp_id}/winners": {
+      "get": {
+        "tags": [
+          "public-competitions"
+        ],
+        "summary": "Public Winners",
+        "description": "Public API: Returns published winners (ranked strictly by votes if judging is OFF, or combined score).",
+        "operationId": "public_winners_api_public_competitions__comp_id__winners_get",
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          },
+          {
+            "name": "top_n",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 50,
+              "minimum": 1,
+              "default": 3,
+              "title": "Top N"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Category"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/public/competitions/{comp_id}/contestants": {
+      "get": {
+        "tags": [
+          "public-competitions"
+        ],
+        "summary": "Get Public Competition Submissions",
+        "description": "Public Website Endpoint:\nReturns submitted artworks / pictures for a competition ONLY after admin publishes them,\nalong with live audience vote counts and whether the current logged-in user has voted.",
+        "operationId": "get_public_competition_submissions_api_public_competitions__comp_id__contestants_get",
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Category"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Search"
+            }
+          },
+          {
+            "name": "sort_by",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Sort order: 'votes', 'recent', or 'name'",
+              "default": "votes",
+              "title": "Sort By"
+            },
+            "description": "Sort order: 'votes', 'recent', or 'name'"
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/public/competitions/{comp_id}/voting-entries": {
+      "get": {
+        "tags": [
+          "public-competitions"
+        ],
+        "summary": "Get Public Competition Submissions",
+        "description": "Public Website Endpoint:\nReturns submitted artworks / pictures for a competition ONLY after admin publishes them,\nalong with live audience vote counts and whether the current logged-in user has voted.",
+        "operationId": "get_public_competition_submissions_api_public_competitions__comp_id__voting_entries_get",
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Category"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Search"
+            }
+          },
+          {
+            "name": "sort_by",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Sort order: 'votes', 'recent', or 'name'",
+              "default": "votes",
+              "title": "Sort By"
+            },
+            "description": "Sort order: 'votes', 'recent', or 'name'"
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/public/competitions/{comp_id}/gallery": {
+      "get": {
+        "tags": [
+          "public-competitions"
+        ],
+        "summary": "Get Public Competition Submissions",
+        "description": "Public Website Endpoint:\nReturns submitted artworks / pictures for a competition ONLY after admin publishes them,\nalong with live audience vote counts and whether the current logged-in user has voted.",
+        "operationId": "get_public_competition_submissions_api_public_competitions__comp_id__gallery_get",
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Category"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Search"
+            }
+          },
+          {
+            "name": "sort_by",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Sort order: 'votes', 'recent', or 'name'",
+              "default": "votes",
+              "title": "Sort By"
+            },
+            "description": "Sort order: 'votes', 'recent', or 'name'"
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/public/competitions/{comp_id}/submissions": {
+      "get": {
+        "tags": [
+          "public-competitions"
+        ],
+        "summary": "Get Public Competition Submissions",
+        "description": "Public Website Endpoint:\nReturns submitted artworks / pictures for a competition ONLY after admin publishes them,\nalong with live audience vote counts and whether the current logged-in user has voted.",
+        "operationId": "get_public_competition_submissions_api_public_competitions__comp_id__submissions_get",
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Category"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Search"
+            }
+          },
+          {
+            "name": "sort_by",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Sort order: 'votes', 'recent', or 'name'",
+              "default": "votes",
+              "title": "Sort By"
+            },
+            "description": "Sort order: 'votes', 'recent', or 'name'"
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/public/competitions/{comp_id}/contestants/{submission_id}/feedbacks": {
       "get": {
         "tags": [
@@ -26866,6 +30614,29 @@
             "schema": {
               "type": "string",
               "title": "Submission Id"
+            }
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
             }
           }
         ],
@@ -27019,7 +30790,7 @@
           "public-competitions"
         ],
         "summary": "Get Public Round Leaderboard",
-        "description": "Public API: Returns the independent official or provisional leaderboard for a specific round (1st, 2nd, 3rd place).",
+        "description": "Public API: Returns the independent official or provisional leaderboard for a specific round (1st, 2nd, 3rd place),\nwith high-speed in-memory caching and optional pagination.",
         "operationId": "get_public_round_leaderboard_api_public_competitions__comp_id__rounds__round_number__leaderboard_get",
         "parameters": [
           {
@@ -27055,6 +30826,45 @@
               ],
               "title": "Category"
             }
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 500,
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "include_categories",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Include Categories"
+            }
           }
         ],
         "responses": {
@@ -27085,7 +30895,7 @@
           "public-competitions"
         ],
         "summary": "Get Public Round Contestants",
-        "description": "Public API: Returns the list of qualified contestants for a specific round.",
+        "description": "Public API: Returns the list of qualified contestants for a specific round with optional pagination.",
         "operationId": "get_public_round_contestants_api_public_competitions__comp_id__rounds__round_number__contestants_get",
         "parameters": [
           {
@@ -27121,6 +30931,35 @@
               ],
               "title": "Category"
             }
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 500,
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
           }
         ],
         "responses": {
@@ -27151,7 +30990,7 @@
           "public-competitions"
         ],
         "summary": "Provisional Leaderboard",
-        "description": "Returns the real-time provisional leaderboard calculated by the ranking service, supporting round and category filtering with high-speed in-memory caching.",
+        "description": "Returns the real-time provisional leaderboard calculated by the ranking service, supporting round, category, and pagination with high-speed in-memory caching.",
         "operationId": "provisional_leaderboard_api_public_competitions__comp_id__leaderboard_get",
         "parameters": [
           {
@@ -27193,6 +31032,45 @@
                 }
               ],
               "title": "Round Number"
+            }
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Skip"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 500,
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "include_categories",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Include Categories"
             }
           }
         ],
@@ -29925,6 +33803,44 @@
         }
       }
     },
+    "/api/health": {
+      "get": {
+        "tags": [
+          "root"
+        ],
+        "summary": "Health",
+        "operationId": "health_api_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/health": {
+      "get": {
+        "tags": [
+          "root"
+        ],
+        "summary": "Health",
+        "operationId": "health_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
     "/razorpay/webhook": {
       "post": {
         "tags": [
@@ -31287,6 +35203,56 @@
         "type": "object",
         "title": "BannerUpdate"
       },
+      "Body_admin_upload_participant_music_api_admin_advanced_competitions__comp_id__participants__reg_id__upload_music_patch": {
+        "properties": {
+          "file": {
+            "type": "string",
+            "contentMediaType": "application/octet-stream",
+            "title": "File"
+          },
+          "field_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Field Name"
+          }
+        },
+        "type": "object",
+        "required": [
+          "file"
+        ],
+        "title": "Body_admin_upload_participant_music_api_admin_advanced_competitions__comp_id__participants__reg_id__upload_music_patch"
+      },
+      "Body_admin_upload_participant_music_api_admin_advanced_competitions__comp_id__participants__reg_id__upload_music_post": {
+        "properties": {
+          "file": {
+            "type": "string",
+            "contentMediaType": "application/octet-stream",
+            "title": "File"
+          },
+          "field_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Field Name"
+          }
+        },
+        "type": "object",
+        "required": [
+          "file"
+        ],
+        "title": "Body_admin_upload_participant_music_api_admin_advanced_competitions__comp_id__participants__reg_id__upload_music_post"
+      },
       "Body_auth_complete_profile_api_auth_complete_profile_post": {
         "properties": {
           "name": {
@@ -31467,6 +35433,23 @@
         ],
         "title": "Body_register_step3_api_auth_register_step3_post"
       },
+      "Body_reject_single_submission_api_admin_advanced_competitions__comp_id__submissions__submission_id__reject_post": {
+        "properties": {
+          "rejection_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rejection Reason"
+          }
+        },
+        "type": "object",
+        "title": "Body_reject_single_submission_api_admin_advanced_competitions__comp_id__submissions__submission_id__reject_post"
+      },
       "Body_submit_files_api_v1_competitions__comp_id__submissions_post": {
         "properties": {
           "files": {
@@ -31482,6 +35465,30 @@
             "type": "string",
             "title": "Field Names",
             "description": "JSON-encoded array of strings or comma-separated list of field names matching dynamic fields"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title",
+            "description": "Optional title/name of the submitted entry or artwork"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description",
+            "description": "Optional description or caption for the submission"
           }
         },
         "type": "object",
@@ -31490,6 +35497,26 @@
           "field_names"
         ],
         "title": "Body_submit_files_api_v1_competitions__comp_id__submissions_post"
+      },
+      "Body_unpublish_competition_submissions_api_admin_advanced_competitions__comp_id__submissions_unpublish_post": {
+        "properties": {
+          "submission_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Submission Ids"
+          }
+        },
+        "type": "object",
+        "title": "Body_unpublish_competition_submissions_api_admin_advanced_competitions__comp_id__submissions_unpublish_post"
       },
       "Body_update_my_profile_api_profile_me_put": {
         "properties": {
@@ -32220,6 +36247,20 @@
             },
             "type": "array",
             "title": "All Participants"
+          },
+          "participants": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ParticipantAttendanceItem"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Participants"
           }
         },
         "type": "object",
@@ -32280,18 +36321,6 @@
             "title": "Age Limit",
             "description": "Formatted age limit string, e.g. '12-15' or '12-15 years'"
           },
-          "description": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Description",
-            "description": "Optional description of this category"
-          },
           "price": {
             "anyOf": [
               {
@@ -32304,6 +36333,18 @@
             ],
             "title": "Price",
             "description": "Category-specific entry fee / price"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description",
+            "description": "Optional description of this category"
           },
           "entry_fee": {
             "anyOf": [
@@ -32630,6 +36671,17 @@
             ],
             "title": "Allow File Upload"
           },
+          "allow_image_upload": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allow Image Upload"
+          },
           "allow_video_link": {
             "anyOf": [
               {
@@ -32752,6 +36804,40 @@
             ],
             "title": "Results Published"
           },
+          "submissions_published": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Submissions Published",
+            "default": false
+          },
+          "gallery_published": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gallery Published"
+          },
+          "public_voting_gallery_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Public Voting Gallery Enabled"
+          },
           "result_status": {
             "anyOf": [
               {
@@ -32762,6 +36848,28 @@
               }
             ],
             "title": "Result Status"
+          },
+          "voting_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Voting Status"
+          },
+          "judging_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Judging Status"
           }
         },
         "type": "object",
@@ -32875,6 +36983,17 @@
         },
         "type": "object",
         "title": "CompetitionRegisterReq"
+      },
+      "CompetitionResetReq": {
+        "properties": {
+          "clear_registrations": {
+            "type": "boolean",
+            "title": "Clear Registrations",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "CompetitionResetReq"
       },
       "CompetitionRoundConfig": {
         "properties": {
@@ -33366,6 +37485,17 @@
             ],
             "title": "Allow File Upload"
           },
+          "allow_image_upload": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allow Image Upload"
+          },
           "allow_video_link": {
             "anyOf": [
               {
@@ -33499,6 +37629,39 @@
             ],
             "title": "Results Published"
           },
+          "submissions_published": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Submissions Published"
+          },
+          "gallery_published": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gallery Published"
+          },
+          "public_voting_gallery_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Public Voting Gallery Enabled"
+          },
           "result_status": {
             "anyOf": [
               {
@@ -33509,6 +37672,28 @@
               }
             ],
             "title": "Result Status"
+          },
+          "voting_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Voting Status"
+          },
+          "judging_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Judging Status"
           }
         },
         "type": "object",
@@ -35072,6 +39257,32 @@
         ],
         "title": "FieldType"
       },
+      "FinalizeByVotesReq": {
+        "properties": {
+          "top_n_winners": {
+            "type": "integer",
+            "maximum": 50.0,
+            "minimum": 1.0,
+            "title": "Top N Winners",
+            "description": "Number of top voted winners to highlight",
+            "default": 3
+          },
+          "publish_results": {
+            "type": "boolean",
+            "title": "Publish Results",
+            "description": "Automatically publish the final vote-based leaderboard and winners",
+            "default": true
+          },
+          "close_voting": {
+            "type": "boolean",
+            "title": "Close Voting",
+            "description": "Close audience voting before locking final vote tallies",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "FinalizeByVotesReq"
+      },
       "ForgotPasswordReq": {
         "properties": {
           "email": {
@@ -36487,9 +40698,31 @@
             "type": "string",
             "title": "User Email"
           },
+          "email": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Email"
+          },
           "user_name": {
             "type": "string",
             "title": "User Name"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
           },
           "full_name": {
             "anyOf": [
@@ -36511,7 +40744,32 @@
                 "type": "null"
               }
             ],
-            "title": "User Phone"
+            "title": "User Phone",
+            "default": ""
+          },
+          "phone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Phone",
+            "default": ""
+          },
+          "phone_number": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Phone Number",
+            "default": ""
           },
           "profile_photo": {
             "anyOf": [
@@ -36534,6 +40792,18 @@
               }
             ],
             "title": "Category",
+            "default": "General"
+          },
+          "division": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Division",
             "default": "General"
           },
           "stage_order": {
@@ -37369,6 +41639,68 @@
         ],
         "title": "ScoreReq"
       },
+      "SeatHoldRequest": {
+        "properties": {
+          "seats": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Seats"
+          },
+          "hold_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hold Token"
+          },
+          "user_email": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Email"
+          }
+        },
+        "type": "object",
+        "title": "SeatHoldRequest"
+      },
+      "SeatReleaseRequest": {
+        "properties": {
+          "hold_token": {
+            "type": "string",
+            "title": "Hold Token"
+          },
+          "seats": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Seats"
+          }
+        },
+        "type": "object",
+        "required": [
+          "hold_token"
+        ],
+        "title": "SeatReleaseRequest"
+      },
       "SessionPINReq": {
         "properties": {
           "pin": {
@@ -38005,6 +42337,91 @@
         },
         "type": "object",
         "title": "SubmissionFormatConfig"
+      },
+      "SubmissionPublishReq": {
+        "properties": {
+          "submission_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Submission Ids",
+            "description": "Specific submission IDs to publish. If omitted/empty, publishes all valid SUBMITTED/APPROVED submissions."
+          },
+          "open_voting": {
+            "type": "boolean",
+            "title": "Open Voting",
+            "description": "If True, ensures audience voting is enabled and voting_status is OPEN.",
+            "default": true
+          },
+          "publish_competition": {
+            "type": "boolean",
+            "title": "Publish Competition",
+            "description": "If True, ensures the competition itself is marked is_published=True so public users can see it.",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "SubmissionPublishReq"
+      },
+      "SubmissionStatusUpdateReq": {
+        "properties": {
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status",
+            "description": "Submission review status: 'APPROVED', 'REJECTED', or 'SUBMITTED'"
+          },
+          "is_published_for_voting": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Is Published For Voting",
+            "description": "Whether this submission is published to normal users for public viewing and voting."
+          },
+          "notes": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Notes"
+          },
+          "rejection_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rejection Reason"
+          }
+        },
+        "type": "object",
+        "title": "SubmissionStatusUpdateReq"
       },
       "TestimonialCreate": {
         "properties": {
@@ -39670,6 +44087,28 @@
               }
             ],
             "title": "Homepage Sections"
+          },
+          "user_login_image_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Login Image Url"
+          },
+          "admin_login_image_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Admin Login Image Url"
           }
         },
         "type": "object",

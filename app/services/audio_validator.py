@@ -111,19 +111,47 @@ STRICT_VIDEO_EXTENSIONS = {
     ".mpe",
     ".mpv",
     ".m2v",
+    ".mpeg4",
+    ".qt",
     ".ts",
     ".mts",
     ".m2ts",
     ".vob",
     ".ogv",
+    ".ogm",
     ".3g2",
+    ".rmvb",
+    ".rm",
+    ".asf",
+    ".divx",
+    ".f4v",
+    ".mxf",
 }
 
 VIDEO_EXTENSIONS = STRICT_VIDEO_EXTENSIONS | {".webm", ".3gp", ".3gpp"}
 
+MAX_VIDEO_UPLOAD_MB = 95.0
+
+ALLOWED_IMAGE_EXTENSIONS = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".bmp",
+    ".tiff",
+    ".tif",
+    ".heic",
+    ".heif",
+    ".avif",
+}
+
+WEB_UNSAFE_IMAGE_EXTENSIONS = {".svg", ".svgz"}
+
 CONVERTIBLE_VIDEO_MIMES = {
     "video/mpeg",
     "video/mp4",
+    "video/mpeg4",
     "video/quicktime",
     "video/x-msvideo",
     "video/x-matroska",
@@ -131,9 +159,14 @@ CONVERTIBLE_VIDEO_MIMES = {
     "video/3gpp",
     "video/3gpp2",
     "video/x-flv",
+    "video/x-f4v",
     "video/x-ms-wmv",
+    "video/x-ms-asf",
+    "video/divx",
     "video/mp2t",
     "video/ogg",
+    "application/mxf",
+    "application/vnd.rn-realmedia-vbr",
     "application/x-mpegurl",
 }
 
@@ -280,13 +313,13 @@ class AudioValidator:
         cls,
         file_obj: UploadFile,
         field_name: str,
-        max_size_mb: float = 150.0,
+        max_size_mb: float = MAX_VIDEO_UPLOAD_MB,
     ) -> None:
         """
-        Validates direct video file uploads (.mp4, .mov, .avi, .mkv, .webm, .m4v, etc.):
-        1. Enforces supported video extensions or video/* MIME types.
+        Validates direct video file uploads (.mp4, .mov, .avi, .mkv, .webm, .wmv, .flv, .rmvb, .mxf, etc.):
+        1. Enforces supported video extensions or video/* MIME types (including mobile application/octet-stream).
         2. Rejects empty files, spoofed HTML/XML text, PDFs, images, archives, and executables.
-        3. Enforces configurable maximum file size.
+        3. Enforces Cloudflare-safe maximum file size (default 95 MB).
         """
         filename = file_obj.filename or ""
         ext = os.path.splitext(filename)[1].lower()
@@ -317,7 +350,7 @@ class AudioValidator:
                 status_code=400,
                 detail=(
                     f"Unsupported video format '{ext or 'unknown'}' for '{field_name}'. "
-                    f"Supported formats: MP4, MOV, AVI, MKV, WEBM, M4V."
+                    f"Supported formats: MP4, MOV, AVI, MKV, WEBM, M4V, WMV, FLV, RMVB, ASF, DIVX, F4V, MXF."
                 ),
             )
 
@@ -327,12 +360,13 @@ class AudioValidator:
                 detail=f"Invalid content type '{file_obj.content_type}' for '{field_name}'. Expected a video file (.mp4, .mov, .avi, .mkv).",
             )
 
+        effective_max_mb = min(float(max_size_mb or MAX_VIDEO_UPLOAD_MB), MAX_VIDEO_UPLOAD_MB)
         file_size = getattr(file_obj, "size", None)
-        max_bytes = int((max_size_mb or 150.0) * 1024 * 1024)
+        max_bytes = int(effective_max_mb * 1024 * 1024)
         if isinstance(file_size, int) and file_size > max_bytes:
             raise HTTPException(
-                status_code=400,
-                detail=f"Video file for '{field_name}' exceeds maximum allowed size of {int(max_size_mb or 150)} MB.",
+                status_code=413,
+                detail=f"Video file for '{field_name}' exceeds maximum allowed size of {int(effective_max_mb)} MB.",
             )
 
         header = await file_obj.read(512)
@@ -363,4 +397,81 @@ class AudioValidator:
                 raise HTTPException(
                     status_code=400,
                     detail=f"Uploaded file for '{field_name}' is not a valid video container.",
+                )
+
+    @classmethod
+    async def validate_image_file(
+        cls,
+        file_obj: UploadFile,
+        field_name: str,
+        max_size_mb: float = 25.0,
+    ) -> None:
+        """
+        Validates image/artwork uploads safely across desktop & mobile browsers:
+        - Accepts PNG, JPG, JPEG, WEBP, GIF, BMP, TIFF, HEIC, HEIF, AVIF (including when reported as application/octet-stream).
+        - Explicitly rejects SVG/SVGZ (XSS risk), PDFs, executables, archives, HTML/XML, and non-image files.
+        """
+        filename = file_obj.filename or ""
+        ext = os.path.splitext(filename)[1].lower()
+        ct = (file_obj.content_type or "").split(";")[0].strip().lower()
+
+        if ext in WEB_UNSAFE_IMAGE_EXTENSIONS or ct in ("image/svg+xml", "image/svg"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"SVG images are blocked for security reasons on '{field_name}'. Please upload PNG, JPG, WEBP, HEIC, AVIF, TIFF, BMP, or GIF.",
+            )
+
+        is_allowed_ext = ext in ALLOWED_IMAGE_EXTENSIONS
+        is_allowed_ct = ct.startswith("image/") and "svg" not in ct
+        is_generic_mobile_ct = ct in ("", "application/octet-stream", "binary/octet-stream", "application/x-unknown")
+
+        if not (is_allowed_ext or (is_allowed_ct and (not ext or ext in ALLOWED_IMAGE_EXTENSIONS))):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Only image files (PNG, JPG, JPEG, WEBP, GIF, HEIC, HEIF, AVIF, TIFF, BMP) "
+                    f"are allowed for '{field_name}'."
+                ),
+            )
+
+        if ct and not (is_allowed_ct or (is_allowed_ext and is_generic_mobile_ct)):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid image content type '{file_obj.content_type}' for '{field_name}'.",
+            )
+
+        file_size = getattr(file_obj, "size", None)
+        max_bytes = int((max_size_mb or 25.0) * 1024 * 1024)
+        if isinstance(file_size, int) and file_size > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Image file for '{field_name}' exceeds maximum allowed size of {int(max_size_mb or 25)} MB.",
+            )
+
+        header = await file_obj.read(512)
+        await file_obj.seek(0)
+
+        if not header:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Uploaded image file for '{field_name}' is empty.",
+            )
+
+        head_stripped = header.lstrip().lower()
+        if head_stripped.startswith((b"<svg", b"<html", b"<!doctype", b"<script", b"<?xml")):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Uploaded file for '{field_name}' contains SVG/HTML/XML markup and is blocked for security reasons.",
+            )
+
+        for sig, label in (
+            (b"%PDF", "PDF document"),
+            (b"MZ", "Windows executable"),
+            (b"\x7fELF", "Linux binary executable"),
+            (b"PK\x03\x04", "ZIP or Office archive"),
+        ):
+            if header.startswith(sig):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Uploaded file for '{field_name}' is a {label}, not an image file.",
                 )

@@ -167,9 +167,9 @@ def normalize_submission_settings(data: Dict[str, Any], is_update: bool = False)
                     "name": "artwork_image",
                     "label": "Artwork / Image Upload",
                     "type": FieldType.IMAGE.value,
-                    "description": "Upload image / artwork entry (.png, .jpg, .jpeg, .webp, .gif)",
+                    "description": "Upload image / artwork entry (.png, .jpg, .jpeg, .webp, .gif, .heic, .heif, .avif, .tiff, .bmp)",
                     "required": True,
-                    "allowed_formats": ["png", "jpg", "jpeg", "webp", "gif"],
+                    "allowed_formats": ["png", "jpg", "jpeg", "webp", "gif", "heic", "heif", "avif", "tiff", "bmp"],
                     "max_size_mb": 25.0,
                     "display_order": order
                 })
@@ -178,10 +178,10 @@ def normalize_submission_settings(data: Dict[str, Any], is_update: bool = False)
                     "name": "file_submission",
                     "label": "File Upload",
                     "type": FieldType.DOCUMENT.value,
-                    "description": "Upload document, image, or video entry (.pdf, .png, .jpg, .webp, .mp4, .mov, .avi, .mkv, .docx, .zip)",
+                    "description": "Upload document, image, or video entry (.pdf, .png, .jpg, .webp, .heic, .mp4, .mov, .avi, .mkv, .docx, .zip)",
                     "required": True,
-                    "allowed_formats": ["pdf", "docx", "doc", "png", "jpg", "jpeg", "webp", "gif", "zip", "mp4", "mov", "avi", "mkv", "webm", "m4v"],
-                    "max_size_mb": 150.0,
+                    "allowed_formats": ["pdf", "docx", "doc", "png", "jpg", "jpeg", "webp", "gif", "heic", "heif", "avif", "tiff", "bmp", "zip", "mp4", "mov", "avi", "mkv", "webm", "m4v", "wmv", "flv", "rmvb", "asf", "divx", "f4v", "mxf"],
+                    "max_size_mb": 95.0,
                     "display_order": order
                 })
             order += 1
@@ -191,10 +191,10 @@ def normalize_submission_settings(data: Dict[str, Any], is_update: bool = False)
                 "name": "video_link",
                 "label": "Video Upload / YouTube Link",
                 "type": FieldType.VIDEO.value,
-                "description": "Provide a YouTube link or upload a video file (.mp4, .mov, .avi, .mkv)",
+                "description": "Provide a YouTube link or upload a video file (.mp4, .mov, .avi, .mkv, .webm, .wmv, .flv, etc. up to 95 MB)",
                 "required": not vu_enabled,
-                "allowed_formats": ["youtube", "mp4", "mov", "avi", "mkv", "webm", "m4v"],
-                "max_size_mb": 150.0,
+                "allowed_formats": ["youtube", "mp4", "mov", "avi", "mkv", "webm", "m4v", "wmv", "flv", "rmvb", "asf", "divx", "f4v", "mxf"],
+                "max_size_mb": 95.0,
                 "display_order": order
             })
             order += 1
@@ -204,10 +204,10 @@ def normalize_submission_settings(data: Dict[str, Any], is_update: bool = False)
                 "name": "video_file",
                 "label": "Video File Upload",
                 "type": FieldType.VIDEO.value,
-                "description": "Upload a video file (.mp4, .mov, .avi, .mkv, .webm, .m4v)",
+                "description": "Upload a video file (.mp4, .mov, .avi, .mkv, .webm, .m4v, .wmv, .flv, etc. up to 95 MB)",
                 "required": not v_enabled,
-                "allowed_formats": ["mp4", "mov", "avi", "mkv", "webm", "m4v", "mpeg", "3gp"],
-                "max_size_mb": 150.0,
+                "allowed_formats": ["mp4", "mov", "avi", "mkv", "webm", "m4v", "wmv", "flv", "mpeg", "3gp", "rmvb", "asf", "divx", "f4v", "mxf"],
+                "max_size_mb": 95.0,
                 "display_order": order
             })
             order += 1

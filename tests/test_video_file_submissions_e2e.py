@@ -328,6 +328,10 @@ async def test_dance_competition_video_uploads_mp4_mov_avi_mkv_e2e():
             )
             assert r_sub3.status_code == 400
             assert "only image files" in r_sub3.json()["detail"].lower()
+
+            # 9. Public gallery exposes explicit media_type and media_files
+            assert mp4_entry["media_type"] == "video"
+            assert isinstance(mp4_entry.get("media_files"), list) and len(mp4_entry["media_files"]) >= 1
     finally:
         for cid in created_comp_ids:
             if ObjectId.is_valid(str(cid)):
@@ -336,4 +340,229 @@ async def test_dance_competition_video_uploads_mp4_mov_avi_mkv_e2e():
             await competition_submission_collection.delete_many({"competition_id": {"$in": [str(cid), ObjectId(str(cid))] if ObjectId.is_valid(str(cid)) else [str(cid)]}})
             await audience_vote_collection.delete_many({"competition_id": {"$in": [str(cid), ObjectId(str(cid))] if ObjectId.is_valid(str(cid)) else [str(cid)]}})
         await user_collection.delete_many({"email": {"$in": all_users}})
+        await admin_collection.delete_many({"email": admin_email})
+
+
+@pytest.mark.asyncio
+async def test_audit_image_heic_svg_video_containers_transcode_and_stream_limit():
+    # 1. Image formats: HEIC/HEIF/AVIF/TIFF/BMP allowed even with octet-stream; SVG strictly blocked
+    heic_hdr = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic" + b"\x00" * 32
+    for fname, payload, ctype in [
+        ("iphone.heic", heic_hdr, "application/octet-stream"),
+        ("photo.heif", heic_hdr, "application/octet-stream"),
+        ("modern.avif", b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00avifmif1" + b"\x00" * 32, "application/octet-stream"),
+        ("scan.tiff", b"II*\x00\x08\x00\x00\x00" + b"\x00" * 32, "application/octet-stream"),
+        ("paint.bmp", b"BM\x36\x00\x00\x00\x00\x00\x00\x00" + b"\x00" * 32, "application/octet-stream"),
+    ]:
+        await AudioValidator.validate_image_file(
+            UploadFile(filename=fname, file=io.BytesIO(payload), headers={"content-type": ctype}),
+            "artwork_image",
+        )
+
+    for fname, payload, ctype in [
+        ("xss.svg", b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', "image/svg+xml"),
+        ("spoof.png", b"<svg onload=alert(1)></svg>", "image/png"),
+        ("bad.png", FAKE_PDF, "image/png"),
+    ]:
+        with pytest.raises(HTTPException) as exc:
+            await AudioValidator.validate_image_file(
+                UploadFile(filename=fname, file=io.BytesIO(payload), headers={"content-type": ctype}),
+                "artwork_image",
+            )
+        assert exc.value.status_code == 400
+
+    # 2. Additional video containers: .rmvb, .asf, .divx, .f4v, .mxf accepted
+    for fname, ctype in [
+        ("clip.rmvb", "application/vnd.rn-realmedia-vbr"),
+        ("clip.asf", "video/x-ms-asf"),
+        ("clip.divx", "video/divx"),
+        ("clip.f4v", "video/x-f4v"),
+        ("clip.mxf", "application/mxf"),
+    ]:
+        await AudioValidator.validate_video_file(
+            UploadFile(filename=fname, file=io.BytesIO(b"\x00\x00\x00\x20" + b"\x00" * 64), headers={"content-type": ctype}),
+            "video_file",
+        )
+
+    # 3. Video upload > 95 MB rejected cleanly with HTTP 413 during streaming
+    big_uf = UploadFile(filename="too_big.mp4", file=io.BytesIO(MP4_BYTES), headers={"content-type": "video/mp4"}, size=96 * 1024 * 1024)
+    with pytest.raises(HTTPException) as exc_big:
+        await AudioValidator.validate_video_file(big_uf, "video_file")
+    assert exc_big.value.status_code == 413
+
+    # 4. Non-native video containers (.avi/.mkv) transcode to MP4 (never resource_type='raw')
+    cloud = settings.CLOUDINARY_CLOUD_NAME or "demo_cloud"
+    transcoded_resp = {"secure_url": f"https://res.cloudinary.com/{cloud}/video/upload/v1/eventora/submissions/videos/clip.mp4"}
+    with (
+        patch.object(settings, "CLOUDINARY_CLOUD_NAME", cloud),
+        patch.object(settings, "CLOUDINARY_API_KEY", "test_key"),
+        patch("app.services.cloudinary_srv.cloudinary.uploader.upload", return_value=transcoded_resp) as up_mock,
+    ):
+        out_url = upload_video(AVI_BYTES, filename="clip.avi")
+        assert out_url == transcoded_resp["secure_url"]
+        assert up_mock.call_args.kwargs["resource_type"] == "video"
+        assert up_mock.call_args.kwargs.get("format") == "mp4"
+
+    # If upload fails completely for a video, upload_video does NOT fall back to unplayable raw
+    with (
+        patch.object(settings, "CLOUDINARY_CLOUD_NAME", cloud),
+        patch.object(settings, "CLOUDINARY_API_KEY", "test_key"),
+        patch("app.services.cloudinary_srv.cloudinary.uploader.upload", side_effect=RuntimeError("codec error")),
+    ):
+        assert upload_video(AVI_BYTES, filename="broken.avi") is None
+
+
+@pytest.mark.asyncio
+async def test_audit_patch_submission_flags_voting_round_and_case_insensitive_emails():
+    uid = str(ObjectId())[:8]
+    admin_email = f"admin_audit_{uid}@upgradetalentsindia.in"
+    contestant_mixed = f"Contestant.Mixed_{uid}@Example.COM"
+    voter_mixed = f"Voter.Mixed_{uid}@Example.COM"
+    comp_id = None
+
+    try:
+        await admin_collection.insert_one({"email": admin_email, "name": "Audit Admin", "role": "super_admin"})
+        await user_collection.insert_many([
+            {
+                "email": contestant_mixed,
+                "name": "Mixed Contestant",
+                "full_name": "Mixed Case Contestant",
+                "phone_number": "9811100001",
+                "parent_phone_number": "9811100002",
+                "address": "Kolkata",
+                "date_of_birth": "2000-01-01",
+                "role": "USER",
+                "is_verified": True,
+                "registration_complete": True,
+                "is_profile_completed": True,
+                "profile_completed": True,
+            },
+            {
+                "email": voter_mixed,
+                "name": "Mixed Voter",
+                "full_name": "Mixed Case Voter",
+                "phone_number": "9811100003",
+                "parent_phone_number": "9811100004",
+                "address": "Kolkata",
+                "date_of_birth": "2000-01-01",
+                "role": "USER",
+                "is_verified": True,
+                "registration_complete": True,
+                "is_profile_completed": True,
+                "profile_completed": True,
+            },
+        ])
+
+        admin_headers = {"Authorization": f"Bearer {create_access_token({'sub': admin_email, 'type': 'admin', 'role': 'super_admin'})}"}
+        voter_lower_headers = {"Authorization": f"Bearer {create_access_token({'sub': voter_mixed.lower(), 'type': 'user'})}"}
+
+        now = datetime.now(timezone.utc)
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as ac:
+            comp_payload = {
+                "title": f"Audit Check Comp {uid}",
+                "description": "Audit PATCH and voting checks",
+                "category": "Dance",
+                "start_date": (now - timedelta(days=1)).isoformat(),
+                "end_date": (now + timedelta(days=10)).isoformat(),
+                "registration_start_date": (now - timedelta(days=2)).isoformat(),
+                "registration_deadline": (now + timedelta(days=5)).isoformat(),
+                "submission_deadline": (now + timedelta(days=8)).isoformat(),
+                "participation_fee": 0.0,
+                "is_published": True,
+                "audience_voting_enabled": True,
+                "judge_scoring_enabled": False,
+                "audience_vote_weight": 100.0,
+                "judge_score_weight": 0.0,
+                "allow_image_upload": True,
+                "allow_file_upload": False,
+                "allow_video_link": False,
+                "allow_audio_upload": False,
+            }
+            r_create = await ac.post("/api/admin/advanced-competitions/", json=comp_payload, headers=admin_headers)
+            assert r_create.status_code == 200, r_create.text
+            comp_id = r_create.json()["_id"]
+
+            # 1. Partial PATCH with only allow_video_upload=True must update fields & allow_video_upload
+            r_patch = await ac.patch(
+                f"/api/admin/advanced-competitions/{comp_id}",
+                json={"allow_video_upload": True, "allow_image_upload": False},
+                headers=admin_headers,
+            )
+            assert r_patch.status_code == 200, r_patch.text
+            patched = await competition_collection.find_one({"_id": ObjectId(comp_id)})
+            assert patched["allow_video_upload"] is True
+            assert "VIDEO_UPLOAD" in patched["submission_formats"]
+
+            # 2. Legacy submission missing `is_published_for_voting` must NOT accept votes before gallery publish
+            sub_res = await competition_submission_collection.insert_one({
+                "competition_id": str(comp_id),
+                "user_email": contestant_mixed,
+                "user_name": "Mixed Case Contestant",
+                "files": {"video_file": "https://res.cloudinary.com/mkbilzxz/video/upload/v1/dance.mp4"},
+                "video_url": "https://res.cloudinary.com/mkbilzxz/video/upload/v1/dance.mp4",
+                "status": "SUBMITTED",
+                "submitted_at": now,
+            })
+            sub_id = str(sub_res.inserted_id)
+
+            r_vote_unpub = await ac.post(
+                f"/api/v1/competitions/{comp_id}/vote",
+                json={"participant_id": sub_id, "source": "WEBSITE"},
+                headers=voter_lower_headers,
+            )
+            assert r_vote_unpub.status_code == 400
+            assert "not been published" in r_vote_unpub.json()["detail"].lower()
+
+            # 3. Publish gallery, seed a Round 1 vote, switch comp to Round 2, vote in Round 2 -> count must reflect Round 2 only
+            r_pub = await ac.post(
+                f"/api/admin/advanced-competitions/{comp_id}/submissions/publish",
+                json={"open_voting": True, "publish_competition": True},
+                headers=admin_headers,
+            )
+            assert r_pub.status_code == 200
+
+            await audience_vote_collection.insert_one({
+                "competition_id": str(comp_id),
+                "participant_id": contestant_mixed.lower(),
+                "submission_id": sub_id,
+                "voter_email": "someone_r1@example.com",
+                "voting_power": 5,
+                "round_number": 1,
+                "created_at": now,
+            })
+            await competition_collection.update_one({"_id": ObjectId(comp_id)}, {"$set": {"current_round": 2}})
+
+            # Also verify public gallery matches mixed-case user record & marks video media_type
+            r_gal = await ac.get(f"/api/v1/competitions/{comp_id}/submissions", headers=voter_lower_headers)
+            assert r_gal.status_code == 200, r_gal.text
+            gal_entry = r_gal.json()["entries"][0]
+            assert gal_entry["media_type"] == "video"
+            assert gal_entry["is_verified"] is True
+
+            # Contestant themselves (even in uppercase/lowercase mismatch) must be blocked as participant if voting
+            c_headers_lower = {"Authorization": f"Bearer {create_access_token({'sub': contestant_mixed.lower(), 'type': 'user'})}"}
+            r_self = await ac.post(
+                f"/api/v1/competitions/{comp_id}/vote",
+                json={"participant_id": sub_id, "source": "WEBSITE"},
+                headers=c_headers_lower,
+            )
+            assert r_self.status_code == 400
+
+            r_vote_r2 = await ac.post(
+                f"/api/v1/competitions/{comp_id}/vote",
+                json={"participant_id": sub_id, "source": "WEBSITE"},
+                headers=voter_lower_headers,
+            )
+            assert r_vote_r2.status_code == 200, r_vote_r2.text
+            # Round 1's 5 votes must NOT bleed into Round 2's audience_votes response!
+            assert r_vote_r2.json()["round_number"] == 2
+            assert r_vote_r2.json()["audience_votes"] == 1
+    finally:
+        if comp_id and ObjectId.is_valid(str(comp_id)):
+            await competition_collection.delete_one({"_id": ObjectId(str(comp_id))})
+            await competition_registration_collection.delete_many({"competition_id": {"$in": [str(comp_id), ObjectId(str(comp_id))]}})
+            await competition_submission_collection.delete_many({"competition_id": {"$in": [str(comp_id), ObjectId(str(comp_id))]}})
+            await audience_vote_collection.delete_many({"competition_id": {"$in": [str(comp_id), ObjectId(str(comp_id))]}})
+        await user_collection.delete_many({"email": {"$in": [contestant_mixed, voter_mixed]}})
         await admin_collection.delete_many({"email": admin_email})

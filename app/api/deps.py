@@ -1,3 +1,4 @@
+import re
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from app.core.security import decode_token
@@ -6,6 +7,17 @@ from app.core.database import user_collection
 security = HTTPBearer()
 
 from app.core.profile_lifecycle import check_profile_completion
+
+
+async def _find_user_ci(email: str):
+    clean = str(email or "").strip()
+    if not clean:
+        return None
+    user = await user_collection.find_one({"email": clean})
+    if user:
+        return user
+    return await user_collection.find_one({"email": {"$regex": f"^{re.escape(clean)}$", "$options": "i"}})
+
 
 async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
     token = credentials.credentials
@@ -23,7 +35,7 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
             detail="Invalid token payload",
         )
         
-    user = await user_collection.find_one({"email": email})
+    user = await _find_user_ci(email)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
@@ -45,7 +57,7 @@ async def get_current_user_allow_incomplete(credentials: HTTPAuthorizationCreden
     if not payload:
         raise HTTPException(status_code=401, detail="Invalid token")
     email = payload.get("sub")
-    user = await user_collection.find_one({"email": email})
+    user = await _find_user_ci(email)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     return user

@@ -779,7 +779,10 @@ async def update_competition(comp_id: str, req: CompetitionUpdateReq, admin: dic
     # Handle submission field toggles / formats update
     submission_keys = [
         "allow_file_upload",
+        "allow_image_upload",
         "allow_video_link",
+        "allow_video_upload",
+        "allow_video_file",
         "allow_audio_upload",
         "submission_formats",
         "submission_format_config",
@@ -795,7 +798,10 @@ async def update_competition(comp_id: str, req: CompetitionUpdateReq, admin: dic
         normalized = normalize_submission_settings(merged_for_norm, is_update=False)
 
         update_data["allow_file_upload"] = normalized["allow_file_upload"]
+        if "allow_image_upload" in normalized:
+            update_data["allow_image_upload"] = normalized["allow_image_upload"]
         update_data["allow_video_link"] = normalized["allow_video_link"]
+        update_data["allow_video_upload"] = normalized.get("allow_video_upload", False)
         update_data["allow_audio_upload"] = normalized["allow_audio_upload"]
         update_data["submission_formats"] = normalized["submission_formats"]
         update_data["submission_format_config"] = normalized["submission_format_config"]
@@ -2383,6 +2389,7 @@ async def list_competition_submissions_admin(
         reg_ref = str(s.get("registration_reference") or reg.get("registration_reference") or (f"CRG-{str(reg['_id'])[:8]}" if reg.get("_id") else f"SUB-{s_id[:8]}"))
         p_cat = str(s.get("category") or reg.get("category") or comp.get("category") or "General")
         urls, primary_url = _extract_submission_media(s)
+        media_meta = CompetitionStageService._extract_submission_media(s)
 
         if search_clean:
             haystack = f"{p_name} {em} {p_phone} {reg_ref} {s.get('title') or ''} {p_cat}".lower()
@@ -2414,12 +2421,15 @@ async def list_competition_submissions_admin(
             "title": s.get("title"),
             "description": s.get("description"),
             "files": s.get("files", {}),
+            "media_type": media_meta["media_type"],
+            "media_files": media_meta["media_files"],
             "image_urls": urls,
             "primary_image_url": primary_url,
             "artwork_url": primary_url,
             "image_url": primary_url,
-            "video_url": s.get("video_url"),
-            "audio_url": s.get("audio_url"),
+            "video_url": s.get("video_url") or media_meta.get("video_url"),
+            "youtube_url": media_meta.get("youtube_url"),
+            "audio_url": s.get("audio_url") or media_meta.get("audio_url"),
             "submission_url": s.get("submission_url") or primary_url,
             "media_url": s.get("media_url") or primary_url,
             "status": str(s.get("status") or "SUBMITTED"),

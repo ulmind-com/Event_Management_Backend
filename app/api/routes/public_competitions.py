@@ -1,4 +1,5 @@
 import asyncio
+import re
 from fastapi import APIRouter, HTTPException, Depends, Query, Header
 from typing import Optional, List, Dict, Any
 from bson import ObjectId
@@ -31,34 +32,21 @@ async def _get_optional_voter_email(authorization: Optional[str]) -> Optional[st
     return str(payload["sub"]).strip().lower()
 
 
+def _ci_email_eq(email: str) -> Dict[str, Any]:
+    return {"$regex": f"^{re.escape(email.strip())}$", "$options": "i"}
+
+
+def _ci_email_in_query(emails: List[str], field: str = "email") -> Dict[str, Any]:
+    lowered = sorted({e.strip().lower() for e in emails if isinstance(e, str) and e.strip()})
+    if not lowered:
+        return {field: {"$in": []}}
+    return {"$expr": {"$in": [{"$toLower": {"$ifNull": [f"${field}", ""]}}, lowered]}}
+
+
 def _extract_pub_submission_media(sub: Optional[dict]) -> tuple[List[str], str]:
     """Extracts ordered media/image URLs and primary URL from a submission document."""
-    if not sub or not isinstance(sub, dict):
-        return [], ""
-    urls: List[str] = []
-    if isinstance(sub.get("image_urls"), list):
-        for u in sub["image_urls"]:
-            if isinstance(u, str) and u.strip() and u.strip() not in urls:
-                urls.append(u.strip())
-    files = sub.get("files")
-    if isinstance(files, dict):
-        for val in files.values():
-            if isinstance(val, str) and val.strip() and val.strip() not in urls:
-                urls.append(val.strip())
-    elif isinstance(files, list):
-        for val in files:
-            if isinstance(val, str) and val.strip() and val.strip() not in urls:
-                urls.append(val.strip())
-    elif isinstance(files, str) and files.strip() and files.strip() not in urls:
-        urls.append(files.strip())
-    for k in ("primary_image_url", "artwork_url", "image_url"):
-        v = sub.get(k)
-        if isinstance(v, str) and v.strip() and v.strip() not in urls:
-            urls.insert(0, v.strip())
-    for k in ("video_url", "submission_url", "media_url", "audio_url"):
-        v = sub.get(k)
-        if isinstance(v, str) and v.strip() and v.strip() not in urls:
-            urls.append(v.strip())
+    meta = CompetitionStageService._extract_submission_media(sub)
+    urls = list(meta.get("all_urls") or [])
     return urls, (urls[0] if urls else "")
 
 router = APIRouter()
@@ -161,7 +149,7 @@ async def get_public_final_present_participants(
         emails = list({(r.get("user_email") or r.get("email") or "").strip().lower() for r in present_regs if (r.get("user_email") or r.get("email"))})
         users_map = {}
         if emails:
-            usrs = await user_collection.find({"email": {"$in": emails}}).to_list(length=len(emails) * 2)
+            usrs = await user_collection.find(_ci_email_in_query(emails)).to_list(length=len(emails) * 2)
             users_map = {(u.get("email") or "").strip().lower(): u for u in usrs}
 
         live_stage = comp.get("live_stage") or {}
@@ -393,14 +381,14 @@ async def get_public_competition_submissions(
     user_voted_targets: set[str] = set()
 
     if voter_email:
-        # Participants of this competition cannot vote
+        # Participants of this competition cannot vote (case-insensitive email lookup)
         voter_has_sub = await competition_submission_collection.find_one({
             "competition_id": {"$in": comp_match},
-            "user_email": voter_email,
+            "user_email": _ci_email_eq(voter_email),
         })
         voter_has_reg = None if voter_has_sub else await competition_registration_collection.find_one({
             "competition_id": {"$in": comp_match},
-            "$or": [{"user_email": voter_email}, {"email": voter_email}],
+            "$or": [{"user_email": _ci_email_eq(voter_email)}, {"email": _ci_email_eq(voter_email)}],
         })
         if voter_has_sub or voter_has_reg:
             can_user_vote = False
@@ -408,7 +396,7 @@ async def get_public_competition_submissions(
             curr_round = comp.get("current_round") or 1
             v_q: Dict[str, Any] = {
                 "competition_id": {"$in": comp_match},
-                "voter_email": {"$in": [voter_email, voter_email.upper()]},
+                "voter_email": _ci_email_eq(voter_email),
             }
             if curr_round == 1:
                 v_q["$and"] = [{"$or": [{"round_number": 1}, {"round_number": {"$exists": False}}, {"round_number": None}]}]
@@ -464,7 +452,7 @@ async def get_public_competition_submissions(
     emails = list({(s.get("user_email") or "").strip().lower() for s in visible_subs if s.get("user_email")})
     users_map: Dict[str, dict] = {}
     if emails:
-        usrs = await user_collection.find({"email": {"$in": emails}}).to_list(length=len(emails) * 2)
+        usrs = await user_collection.find(_ci_email_in_query(emails)).to_list(length=len(emails) * 2)
         users_map = {(u.get("email") or "").strip().lower(): u for u in usrs}
 
     entries: List[Dict[str, Any]] = []
@@ -481,7 +469,9 @@ async def get_public_competition_submissions(
             or (em.split("@")[0].replace(".", " ").title() if "@" in em else "Contestant")
         )
         p_cat = str(s.get("category") or comp.get("category") or "General")
-        urls, primary_url = _extract_pub_submission_media(s)
+        media_meta = CompetitionStageService._extract_submission_media(s)
+        urls = list(media_meta.get("all_urls") or [])
+        primary_url = urls[0] if urls else ""
 
         if search_clean:
             haystack = f"{p_name} {s.get('title') or ''} {s.get('description') or ''} {p_cat}".lower()
@@ -515,12 +505,15 @@ async def get_public_competition_submissions(
             "title": s.get("title"),
             "description": s.get("description"),
             "files": s.get("files", {}),
+            "media_type": media_meta["media_type"],
+            "media_files": media_meta["media_files"],
             "image_urls": urls,
             "primary_image_url": primary_url,
             "artwork_url": primary_url,
             "image_url": primary_url,
-            "video_url": s.get("video_url"),
-            "audio_url": s.get("audio_url"),
+            "video_url": s.get("video_url") or media_meta.get("video_url"),
+            "youtube_url": media_meta.get("youtube_url"),
+            "audio_url": s.get("audio_url") or media_meta.get("audio_url"),
             "submission_url": s.get("submission_url") or primary_url,
             "media_url": s.get("media_url") or primary_url,
             "audience_votes": v_power,
@@ -641,10 +634,10 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
     if not req_participant_id:
         raise HTTPException(status_code=400, detail="Participant ID is required.")
 
-    # Look up target contestant / submission
-    sub_conditions = [
-        {"user_email": req_participant_id},
-        {"_id": req_participant_id}
+    # Look up target contestant / submission (case-insensitive on email)
+    sub_conditions: List[Dict[str, Any]] = [
+        {"user_email": _ci_email_eq(req_participant_id)} if "@" in req_participant_id else {"user_email": req_participant_id},
+        {"_id": req_participant_id},
     ]
     if ObjectId.is_valid(req_participant_id):
         sub_conditions.append({"_id": ObjectId(req_participant_id)})
@@ -657,10 +650,10 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
 
     registration = None
     if not submission:
-        reg_conditions = [
-            {"user_email": req_participant_id},
-            {"email": req_participant_id},
-            {"_id": req_participant_id}
+        reg_conditions: List[Dict[str, Any]] = [
+            {"user_email": _ci_email_eq(req_participant_id)} if "@" in req_participant_id else {"user_email": req_participant_id},
+            {"email": _ci_email_eq(req_participant_id)} if "@" in req_participant_id else {"email": req_participant_id},
+            {"_id": req_participant_id},
         ]
         if ObjectId.is_valid(req_participant_id):
             reg_conditions.append({"_id": ObjectId(req_participant_id)})
@@ -673,12 +666,19 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
     if not submission and not registration:
         raise HTTPException(status_code=400, detail="Participant is not an eligible contestant.")
 
+    is_gallery_published = bool(
+        comp.get("submissions_published")
+        or comp.get("gallery_published")
+        or comp.get("public_voting_gallery_enabled")
+    )
     if submission:
         if str(submission.get("status", "")).upper() == "REJECTED":
             raise HTTPException(status_code=400, detail="Rejected submissions cannot receive votes.")
-        if submission.get("is_published_for_voting") is False and comp.get("submissions_published") is not True:
+        if submission.get("is_published_for_voting") is False and not is_gallery_published:
             raise HTTPException(status_code=400, detail="Submissions have not been published for public voting yet.")
-    elif comp.get("allow_image_upload") and not comp.get("submissions_published"):
+        if ("submissions_published" in comp) and (not is_gallery_published) and (submission.get("is_published_for_voting") is not True):
+            raise HTTPException(status_code=400, detail="Submissions have not been published for public voting yet.")
+    elif comp.get("allow_image_upload") and not is_gallery_published:
         raise HTTPException(status_code=400, detail="Submissions have not been published for public voting yet.")
 
     # Target contestant info
@@ -708,10 +708,10 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
         )
 
     # ── Rule 2: Competition Participant Prevention ──
-    # A registered participant in this competition cannot cast audience votes
+    # A registered participant in this competition cannot cast audience votes (case-insensitive)
     voter_has_sub = await competition_submission_collection.find_one({
         "competition_id": {"$in": comp_id_match},
-        "user_email": voter_email
+        "user_email": _ci_email_eq(voter_email),
     })
 
     voter_has_reg = None
@@ -719,8 +719,8 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
         voter_has_reg = await competition_registration_collection.find_one({
             "competition_id": {"$in": comp_id_match},
             "$or": [
-                {"user_email": voter_email},
-                {"email": voter_email}
+                {"user_email": _ci_email_eq(voter_email)},
+                {"email": _ci_email_eq(voter_email)},
             ]
         })
 
@@ -728,7 +728,7 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
         from app.core.database import registration_collection
         voter_has_legacy = await registration_collection.find_one({
             "activity_id": {"$in": comp_id_match},
-            "email": voter_email,
+            "email": _ci_email_eq(voter_email),
             "activity_type": "competition"
         })
         if voter_has_legacy:
@@ -746,9 +746,9 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
     canonical_pid = target_email or req_participant_id
     sub_id_str = str(submission["_id"]) if submission else None
 
-    dup_filters = [
-        {"participant_id": req_participant_id},
-        {"participant_id": canonical_pid}
+    dup_filters: List[Dict[str, Any]] = [
+        {"participant_id": _ci_email_eq(req_participant_id)} if "@" in req_participant_id else {"participant_id": req_participant_id},
+        {"participant_id": _ci_email_eq(canonical_pid)} if "@" in canonical_pid else {"participant_id": canonical_pid},
     ]
     if sub_id_str:
         dup_filters.append({"participant_id": sub_id_str})
@@ -757,7 +757,7 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
     dup_query = {
         "competition_id": {"$in": comp_id_match},
         "$or": dup_filters,
-        "voter_email": {"$in": [voter_email, user["email"]]}
+        "voter_email": _ci_email_eq(voter_email),
     }
     if target_round == 1:
         dup_query["$and"] = [{"$or": [{"round_number": 1}, {"round_number": {"$exists": False}}, {"round_number": None}]}]
@@ -801,12 +801,23 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
     from app.core.websocket import ws_manager
     await ws_manager.broadcast_to_competition(comp_id_str, {"type": "LEADERBOARD_UPDATED", "round_number": target_round})
 
-    # Compute updated vote total for target contestant
-    v_match = [{"participant_id": canonical_pid}]
+    # Compute updated vote total for target contestant filtered by target_round
+    v_match: List[Dict[str, Any]] = [
+        {"participant_id": _ci_email_eq(canonical_pid)} if "@" in canonical_pid else {"participant_id": canonical_pid}
+    ]
     if sub_id_str:
         v_match.extend([{"participant_id": sub_id_str}, {"submission_id": sub_id_str}])
+    agg_match: Dict[str, Any] = {
+        "competition_id": {"$in": comp_id_match},
+        "$or": v_match,
+    }
+    if target_round == 1:
+        agg_match["$and"] = [{"$or": [{"round_number": 1}, {"round_number": {"$exists": False}}, {"round_number": None}]}]
+    else:
+        agg_match["round_number"] = target_round
+
     agg = await audience_vote_collection.aggregate([
-        {"$match": {"competition_id": {"$in": comp_id_match}, "$or": v_match}},
+        {"$match": agg_match},
         {"$group": {"_id": None, "total": {"$sum": {"$ifNull": ["$voting_power", 1]}}}}
     ]).to_list(1)
     updated_votes = int(agg[0]["total"]) if agg else voting_power
@@ -1058,7 +1069,7 @@ async def _calc_provisional_leaderboard(
             {"participant_id": 1, "user_email": 1, "submission_id": 1, "total_score": 1, "scores": 1},
         ).to_list(length=20000),
         user_collection.find(
-            {"email": {"$in": emails}},
+            _ci_email_in_query(emails),
             {
                 "email": 1,
                 "full_name": 1,
@@ -1077,7 +1088,7 @@ async def _calc_provisional_leaderboard(
     )
 
     users_by_email: Dict[str, Dict[str, Any]] = {
-        u.get("email"): u for u in user_docs if u.get("email")
+        (u.get("email") or "").strip().lower(): u for u in user_docs if u.get("email")
     }
 
     # Pre-index submission_id -> owner emails so each vote/score doc maps cleanly without N+1 queries

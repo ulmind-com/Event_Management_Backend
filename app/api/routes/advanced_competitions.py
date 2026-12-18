@@ -27,8 +27,16 @@ import uuid
 import os
 import json
 import re
+import tempfile
 
-from app.services.audio_validator import AudioValidator, ALLOWED_AUDIO_EXTENSIONS, STRICT_VIDEO_EXTENSIONS, VIDEO_EXTENSIONS
+from app.services.audio_validator import (
+    AudioValidator,
+    ALLOWED_AUDIO_EXTENSIONS,
+    STRICT_VIDEO_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    WEB_UNSAFE_IMAGE_EXTENSIONS,
+    MAX_VIDEO_UPLOAD_MB,
+)
 from app.services.cloudinary_srv import upload_image, upload_audio, upload_video
 from app.core.profile_lifecycle import check_profile_completion, assert_dob_modification_allowed
 from app.services.competition_lifecycle import (
@@ -41,6 +49,47 @@ from app.core.cache import FastCache
 from app.core.websocket import ws_manager
 from app.services.share_service import ShareService
 from app.schemas.share import ShareLinkResponse
+
+async def _spool_upload_to_temp_file(
+    file_obj: UploadFile,
+    field_name: str,
+    max_size_mb: float,
+) -> tempfile.SpooledTemporaryFile:
+    """
+    Streams UploadFile in 1 MB chunks into a SpooledTemporaryFile (spools to disk above 8 MB)
+    so large video/audio uploads never exhaust Render's 512 MB RAM, while enforcing max_size_mb.
+    """
+    await file_obj.seek(0)
+    max_bytes = int(max(float(max_size_mb or 25.0), 1.0) * 1024 * 1024)
+    spooled = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024, mode="w+b")
+    total_bytes = 0
+    chunk_size = 1024 * 1024
+
+    try:
+        while True:
+            chunk = await file_obj.read(chunk_size)
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            if total_bytes > max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Uploaded file for '{field_name}' exceeds maximum allowed size of {int(max_size_mb)} MB.",
+                )
+            spooled.write(chunk)
+
+        if total_bytes == 0:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Uploaded file for '{field_name}' is empty.",
+            )
+
+        spooled.seek(0)
+        return spooled
+    except Exception:
+        spooled.close()
+        raise
+
 
 router = APIRouter()
 
@@ -1139,29 +1188,30 @@ async def submit_files(
             )
         )
 
-        # Reject binary files in URL-only fields and video files in IMAGE-only fields
+        # Reject binary files in URL-only fields and SVG/unsafe scripts
         if is_url_only_field:
             raise HTTPException(
                 status_code=400,
                 detail=f"Field '{field_name}' only accepts a valid YouTube URL link, not a binary file upload."
             )
+        if file_ext in WEB_UNSAFE_IMAGE_EXTENSIONS or ct in ("image/svg+xml", "image/svg"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"SVG images are blocked for security reasons on '{field_name}'."
+            )
         if is_image_field:
-            allowed_img_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
-            if file_ext not in allowed_img_exts and not ct.startswith("image/"):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Only image files (PNG, JPG, JPEG, WEBP, GIF) are allowed for '{field_name}'."
-                )
-
-        # 3. Direct video upload verification (.mp4, .mov, .avi, .mkv, etc.)
-        if is_direct_video_upload:
+            max_img_mb = float(field_cfg.get("max_size_mb") or 25.0)
+            await AudioValidator.validate_image_file(file_obj, field_name, max_size_mb=max_img_mb)
+            upload_max_mb = max_img_mb
+        # 3. Direct video upload verification (.mp4, .mov, .avi, .mkv, .wmv, .flv, .rmvb, etc.)
+        elif is_direct_video_upload:
             if not (allow_video_upload or allow_video or allow_file):
                 raise HTTPException(
                     status_code=400,
                     detail=f"Video file uploads are not allowed for this competition."
                 )
-            max_vid_mb = float(field_cfg.get("max_size_mb") or 150.0)
-            await AudioValidator.validate_video_file(file_obj, field_name, max_size_mb=max_vid_mb)
+            upload_max_mb = min(float(field_cfg.get("max_size_mb") or MAX_VIDEO_UPLOAD_MB), MAX_VIDEO_UPLOAD_MB)
+            await AudioValidator.validate_video_file(file_obj, field_name, max_size_mb=upload_max_mb)
         # 4. Audio upload verification (also accepts video/MPEG files on AUDIO fields and converts to MP3)
         elif is_audio_field or is_convertible_video_for_audio or (is_audio_candidate and not allow_file):
             if not allow_audio:
@@ -1170,6 +1220,7 @@ async def submit_files(
                     detail=f"Audio uploads are not allowed for this competition."
                 )
             await AudioValidator.validate_audio_file(file_obj, field_name, allow_video_to_audio=True)
+            upload_max_mb = min(float(field_cfg.get("max_size_mb") or MAX_VIDEO_UPLOAD_MB), MAX_VIDEO_UPLOAD_MB)
         else:
             # 5. General / Image file upload verification
             if not allow_file:
@@ -1177,37 +1228,37 @@ async def submit_files(
                     status_code=400,
                     detail=f"File uploads are not allowed for this competition."
                 )
+            upload_max_mb = min(float(field_cfg.get("max_size_mb") or MAX_VIDEO_UPLOAD_MB), MAX_VIDEO_UPLOAD_MB)
 
-        # 6. Stream to Cloudinary
-        await file_obj.seek(0)
-        file_bytes = await file_obj.read()
-        if not file_bytes:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Uploaded file for '{field_name}' is empty."
-            )
-
-        if (is_audio_field and not is_direct_video_upload) or (is_audio_candidate and not is_direct_video_upload):
-            cloud_url = await asyncio.to_thread(
-                upload_audio,
-                file_bytes,
-                folder="eventora/submissions",
-                filename=file_obj.filename,
-            )
-        elif is_direct_video_upload:
-            cloud_url = await asyncio.to_thread(
-                upload_video,
-                file_bytes,
-                folder="eventora/submissions/videos",
-                filename=file_obj.filename,
-            )
-        else:
-            cloud_url = await asyncio.to_thread(
-                upload_image,
-                file_bytes,
-                folder="eventora/submissions",
-                filename=file_obj.filename,
-            )
+        # 6. Stream to disk-backed temp file in 1 MB chunks (low-RAM) & upload to Cloudinary
+        temp_stream = await _spool_upload_to_temp_file(file_obj, field_name, max_size_mb=upload_max_mb)
+        try:
+            if (is_audio_field and not is_direct_video_upload) or (is_audio_candidate and not is_direct_video_upload):
+                cloud_url = await asyncio.to_thread(
+                    upload_audio,
+                    temp_stream,
+                    folder="eventora/submissions",
+                    filename=file_obj.filename,
+                )
+            elif is_direct_video_upload:
+                cloud_url = await asyncio.to_thread(
+                    upload_video,
+                    temp_stream,
+                    folder="eventora/submissions/videos",
+                    filename=file_obj.filename,
+                )
+            else:
+                cloud_url = await asyncio.to_thread(
+                    upload_image,
+                    temp_stream,
+                    folder="eventora/submissions",
+                    filename=file_obj.filename,
+                )
+        finally:
+            try:
+                temp_stream.close()
+            except Exception:
+                pass
         if not cloud_url:
             raise HTTPException(
                 status_code=500,
@@ -1375,8 +1426,11 @@ async def submit_files(
         "is_update": is_edit,
         "submission_id": sub_id,
         "files": merged_files,
+        "media_type": media_meta["media_type"],
+        "media_files": media_meta["media_files"],
         "audio_url": primary_audio_url,
         "video_url": primary_video_url,
+        "youtube_url": media_meta.get("youtube_url"),
         "submission_url": primary_sub_url,
         "image_urls": media_urls,
         "primary_image_url": primary_media_url,

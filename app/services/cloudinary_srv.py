@@ -84,8 +84,10 @@ def upload_image(
 
     # Extract clean filename if provided
     clean_filename = None
+    ext = ""
     if filename:
         clean_filename = os.path.basename(filename)
+        ext = os.path.splitext(clean_filename)[1].lower()
 
     upload_options: dict[str, Any] = {
         "folder": folder,
@@ -96,6 +98,24 @@ def upload_image(
         upload_options["use_filename"] = True
         upload_options["unique_filename"] = True
         upload_options["filename_override"] = clean_filename
+
+    # Normalize iPhone/camera formats (HEIC/HEIF/TIFF/BMP) into browser-friendly WEBP on upload
+    non_web_image_exts = {".heic", ".heif", ".tiff", ".tif", ".bmp"}
+    if resource_type == "auto" and ext in non_web_image_exts:
+        try:
+            norm_opts = {**upload_options, "resource_type": "image", "format": "webp"}
+            response = cloudinary.uploader.upload(file_data, **norm_opts)
+            secure_url = response.get("secure_url")
+            if secure_url and is_valid_cloudinary_url(secure_url):
+                logger.info(f"Normalized {ext} image to browser-playable WEBP on Cloudinary: {secure_url}")
+                return secure_url
+        except Exception as img_norm_exc:
+            logger.warning(f"Image normalization to WEBP skipped ({img_norm_exc}); falling back to standard upload...")
+            if hasattr(file_data, "seek"):
+                try:
+                    file_data.seek(0)
+                except Exception:
+                    pass
 
     # Strategy 1: Attempt standard upload (default: resource_type='auto')
     try:
@@ -245,9 +265,11 @@ def upload_video(
     filename: Optional[str] = None,
 ) -> Optional[str]:
     """
-    Upload a direct video file (.mp4, .mov, .avi, .mkv, .webm, etc.) to Cloudinary
+    Upload a direct video file (.mp4, .mov, .avi, .mkv, .wmv, .flv, .rmvb, etc.) to Cloudinary
     using `resource_type="video"` (and chunked `upload_large` for files over 20 MB).
-    Falls back to `resource_type="raw"` only if video ingestion rejects an exotic codec.
+    Ensures non-browser-native containers (.avi, .mkv, .wmv, .flv, .mov, etc.) are transcoded
+    to browser-playable MP4 (or delivered with an on-the-fly `.mp4` Cloudinary transformation URL)
+    and never degrades to an unplayable `resource_type="raw"` binary.
     """
     if not settings.CLOUDINARY_CLOUD_NAME or not settings.CLOUDINARY_API_KEY:
         logger.error("Cloudinary credentials not configured in settings.")
@@ -269,6 +291,10 @@ def upload_video(
                 size_bytes = 0
 
     clean_filename = os.path.basename(filename) if filename else None
+    ext = os.path.splitext(clean_filename or "")[1].lower()
+    web_native_video_exts = {".mp4", ".webm", ".m4v"}
+    needs_mp4_transcode = bool(ext) and ext not in web_native_video_exts
+
     video_options: dict[str, Any] = {
         "folder": folder,
         "resource_type": "video",
@@ -278,7 +304,28 @@ def upload_video(
         video_options["unique_filename"] = True
         video_options["filename_override"] = clean_filename
 
-    # Strategy 1: Native Cloudinary video resource upload (chunked for large videos > 20 MB)
+    # Strategy 1: For small/medium non-MP4 containers (.avi/.mkv/.wmv/.flv/.mov), transcode to MP4 on upload
+    if needs_mp4_transcode and size_bytes <= 20 * 1024 * 1024:
+        try:
+            if hasattr(stream, "seek"):
+                try:
+                    stream.seek(0)
+                except Exception:
+                    pass
+            mp4_opts = {
+                **video_options,
+                "format": "mp4",
+                "video_codec": "auto",
+            }
+            response = cloudinary.uploader.upload(stream, **mp4_opts)
+            secure_url = response.get("secure_url")
+            if secure_url and is_valid_cloudinary_url(secure_url):
+                logger.info(f"Video ({ext}) transcoded to playable MP4 on Cloudinary: {secure_url}")
+                return secure_url
+        except Exception as exc:
+            logger.warning(f"Cloudinary synchronous MP4 transcode skipped for {ext} ({exc}); uploading native video...")
+
+    # Strategy 2: Native Cloudinary video upload (chunked for > 20 MB), returning MP4 delivery URL when non-native
     try:
         if hasattr(stream, "seek"):
             try:
@@ -293,17 +340,30 @@ def upload_video(
             )
         else:
             response = cloudinary.uploader.upload(stream, **video_options)
-        secure_url = response.get("secure_url")
+
+        public_id = response.get("public_id") if isinstance(response, dict) else None
+        if needs_mp4_transcode and public_id:
+            mp4_url, _ = cloudinary.utils.cloudinary_url(
+                public_id,
+                resource_type="video",
+                format="mp4",
+                video_codec="auto",
+                secure=True,
+            )
+            if mp4_url and is_valid_cloudinary_url(mp4_url):
+                logger.info(f"Derived browser-playable MP4 URL from native Cloudinary video: {mp4_url}")
+                return mp4_url
+
+        secure_url = response.get("secure_url") if isinstance(response, dict) else None
         if secure_url and is_valid_cloudinary_url(secure_url):
             logger.info(f"Video uploaded to Cloudinary: {secure_url}")
             return secure_url
         elif secure_url:
             logger.error(f"Cloudinary video upload returned invalid/untrusted URL: {secure_url}")
     except Exception as exc:
-        logger.warning(f"Cloudinary native video upload failed ({exc}); retrying with resource_type='raw'...")
+        logger.error(f"Cloudinary video upload failed: {exc}", exc_info=True)
 
-    # Strategy 2: Fallback to raw storage so rare/custom codecs don't block submission
-    return upload_image(stream, folder=folder, resource_type="raw", filename=filename)
+    return None
 
 
 def extract_cloudinary_asset(url: Optional[str]) -> Optional[Tuple[str, str]]:

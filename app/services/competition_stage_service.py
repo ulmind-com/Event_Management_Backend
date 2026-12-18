@@ -87,20 +87,29 @@ class CompetitionStageService:
     @staticmethod
     def _extract_submission_media(sub: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         """
-        Extracts real HTTP(S) media URLs (audio tracks, YouTube links, videos, images)
-        from a competition submission document while ignoring live-stage placeholder metadata.
+        Extracts real HTTP(S) media URLs (audio tracks, YouTube links, videos, images, files)
+        from a competition submission document while classifying each item's `media_type`
+        and ignoring live-stage placeholder metadata.
         """
         if not isinstance(sub, dict) or not sub:
             return {
                 "files": {},
                 "media_files": [],
+                "media_type": "none",
+                "all_urls": [],
+                "pure_image_urls": [],
                 "submission_url": None,
                 "audio_url": None,
+                "video_url": None,
+                "youtube_url": None,
+                "image_url": None,
             }
 
         raw_files = sub.get("files") if isinstance(sub.get("files"), dict) else {}
         valid_files: Dict[str, str] = {}
         media_files: List[Dict[str, Any]] = []
+        all_urls: List[str] = []
+        pure_image_urls: List[str] = []
         seen_urls = set()
 
         audio_exts = (
@@ -109,8 +118,18 @@ class CompetitionStageService:
             ".weba", ".mka", "/audio/",
         )
         audio_keywords = ("audio", "song", "track", "music", "sound", "vocal", "bgm")
-        video_exts = (".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".mpeg", ".mpg", ".flv", ".wmv", ".ogv")
+        video_exts = (
+            ".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".mpeg", ".mpg",
+            ".mpe", ".mpv", ".m2v", ".mpeg4", ".qt", ".ts", ".mts", ".m2ts",
+            ".flv", ".wmv", ".ogv", ".ogm", ".rmvb", ".rm", ".asf", ".divx",
+            ".f4v", ".mxf",
+        )
         video_keywords = ("video", "dance", "performance", "clip", "reel")
+        image_exts = (
+            ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff", ".tif",
+            ".heic", ".heif", ".avif",
+        )
+        doc_exts = (".pdf", ".doc", ".docx", ".zip", ".rar", ".txt", ".ppt", ".pptx")
 
         def _add_media(label: str, raw_val: Any) -> None:
             if not isinstance(raw_val, str):
@@ -124,33 +143,67 @@ class CompetitionStageService:
             if url in seen_urls:
                 return
             seen_urls.add(url)
+            all_urls.append(url)
 
             lu = url.lower()
             lu_path = lu.split("?", 1)[0]
             lk = clean_label.lower()
+
             is_youtube = "youtube.com" in lu or "youtu.be" in lu
             is_video_ext = any(lu_path.endswith(ext) or f"{ext}?" in lu for ext in video_exts)
-            is_audio = (not is_youtube) and (not is_video_ext) and (
-                any(ext in lu for ext in audio_exts)
+            is_audio_ext = any(lu_path.endswith(ext) or f"{ext}?" in lu for ext in audio_exts)
+            is_image_ext = any(lu_path.endswith(ext) or f"{ext}?" in lu for ext in image_exts)
+            is_doc_ext = any(lu_path.endswith(ext) or f"{ext}?" in lu for ext in doc_exts)
+
+            is_audio = (not is_youtube) and (not is_video_ext) and (not is_image_ext) and (
+                is_audio_ext
                 or (any(kw in lk for kw in audio_keywords) and not any(vkw in lk for vkw in video_keywords))
             )
-            is_video = is_youtube or is_video_ext or (
-                not is_audio and any(vkw in lk for vkw in video_keywords)
+            is_video = (not is_youtube) and (not is_audio) and (
+                is_video_ext
+                or "/video/upload/" in lu
+                or any(vkw in lk for vkw in video_keywords)
             )
+            is_image = (not is_youtube) and (not is_audio) and (not is_video) and (not is_doc_ext) and (
+                is_image_ext or "/image/upload/" in lu or "image" in lk or "art" in lk or "photo" in lk or "picture" in lk
+            )
+
+            if is_youtube:
+                m_type = "youtube"
+            elif is_audio:
+                m_type = "audio"
+            elif is_video:
+                m_type = "video"
+            elif is_image:
+                m_type = "image"
+                pure_image_urls.append(url)
+            else:
+                m_type = "file"
+
             media_files.append({
                 "label": clean_label,
                 "url": url,
-                "is_audio": is_audio,
-                "is_video": is_video,
+                "media_type": m_type,
+                "is_image": is_image,
+                "is_video": is_video or is_youtube,
                 "is_youtube": is_youtube,
+                "is_audio": is_audio,
             })
 
         for k, v in raw_files.items():
             _add_media(k, v)
 
-        for fallback_key in ("audio_url", "video_url", "submission_url", "video_link", "file_url", "media_url"):
+        for fallback_key in (
+            "primary_image_url", "artwork_url", "image_url",
+            "audio_url", "video_url", "youtube_url", "submission_url",
+            "video_link", "file_url", "media_url",
+        ):
             if sub.get(fallback_key):
                 _add_media(fallback_key.replace("_", " ").title(), sub.get(fallback_key))
+
+        if isinstance(sub.get("image_urls"), list):
+            for idx, u in enumerate(sub["image_urls"]):
+                _add_media(f"Media {idx + 1}", u)
 
         audio_url: Optional[str] = None
         raw_explicit_audio = sub.get("audio_url")
@@ -162,23 +215,39 @@ class CompetitionStageService:
                     audio_url = item["url"]
                     break
 
+        youtube_url: Optional[str] = None
+        for item in media_files:
+            if item["is_youtube"]:
+                youtube_url = item["url"]
+                break
+
         video_url: Optional[str] = None
         raw_explicit_video = sub.get("video_url")
         if isinstance(raw_explicit_video, str) and raw_explicit_video.strip().startswith(("http://", "https://")):
             video_url = raw_explicit_video.strip()
         else:
             for item in media_files:
-                if item.get("is_video"):
+                if item["media_type"] in ("video", "youtube"):
                     video_url = item["url"]
                     break
 
-        submission_url = audio_url or video_url or (media_files[0]["url"] if media_files else None)
+        image_url: Optional[str] = pure_image_urls[0] if pure_image_urls else None
+        submission_url = audio_url or video_url or image_url or (media_files[0]["url"] if media_files else None)
+        primary_media_type = media_files[0]["media_type"] if media_files else "none"
+        if audio_url and primary_media_type == "none":
+            primary_media_type = "audio"
+
         return {
             "files": valid_files,
             "media_files": media_files,
+            "media_type": primary_media_type,
+            "all_urls": all_urls,
+            "pure_image_urls": pure_image_urls,
             "submission_url": submission_url,
             "audio_url": audio_url,
             "video_url": video_url,
+            "youtube_url": youtube_url,
+            "image_url": image_url,
         }
 
     @classmethod

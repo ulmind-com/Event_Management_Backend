@@ -224,6 +224,12 @@ async def test_dance_competition_video_uploads_mp4_mov_avi_mkv_e2e():
             assert admin_subs_data["total_submissions"] == 4
             assert all(item.get("video_url") for item in admin_subs_data["submissions"])
 
+            # Registration deadline must have passed before publishing
+            await competition_collection.update_one(
+                {"_id": ObjectId(comp_id)},
+                {"$set": {"registration_deadline": (now - timedelta(minutes=5)).isoformat()}},
+            )
+
             r_pub = await ac.post(
                 f"/api/admin/advanced-competitions/{comp_id}/submissions/publish",
                 json={"open_voting": True, "publish_competition": True},
@@ -514,7 +520,11 @@ async def test_audit_patch_submission_flags_voting_round_and_case_insensitive_em
             assert r_vote_unpub.status_code == 400
             assert "not been published" in r_vote_unpub.json()["detail"].lower()
 
-            # 3. Publish gallery, seed a Round 1 vote, switch comp to Round 2, vote in Round 2 -> count must reflect Round 2 only
+            # 3. Publish gallery (after registration deadline), seed a Round 1 vote, switch comp to Round 2, vote in Round 2 -> count must reflect Round 2 only
+            await competition_collection.update_one(
+                {"_id": ObjectId(comp_id)},
+                {"$set": {"registration_deadline": (now - timedelta(minutes=5)).isoformat()}},
+            )
             r_pub = await ac.post(
                 f"/api/admin/advanced-competitions/{comp_id}/submissions/publish",
                 json={"open_voting": True, "publish_competition": True},

@@ -42,6 +42,8 @@ from app.core.profile_lifecycle import check_profile_completion, assert_dob_modi
 from app.services.competition_lifecycle import (
     assert_registration_allowed,
     evaluate_competition_registration_status,
+    evaluate_submission_publish_eligibility,
+    evaluate_voting_window,
     ci_email_eq,
 )
 from app.services.competition_submission_config import enrich_competition_submission_config
@@ -227,6 +229,18 @@ async def get_competition_by_id(comp_id: str):
     comp["is_registration_open"] = lifecycle_status["is_registration_open"]
     comp["can_register"] = lifecycle_status["can_register"]
     comp["registration_reason"] = lifecycle_status["reason"]
+
+    # Enrich with real-time voting window & publish eligibility
+    v_eval = evaluate_voting_window(comp)
+    p_eval = evaluate_submission_publish_eligibility(comp)
+    comp["voting_duration_days"] = v_eval["voting_duration_days"]
+    comp["voting_time"] = v_eval["voting_duration_days"]
+    comp["voting_starts_at"] = v_eval["voting_starts_at"]
+    comp["voting_ends_at"] = v_eval["voting_ends_at"]
+    comp["voting_remaining_seconds"] = v_eval["voting_remaining_seconds"]
+    comp["can_vote"] = v_eval["can_vote"]
+    comp["voting_status"] = v_eval["effective_voting_status"]
+    comp["can_publish_submissions"] = p_eval["can_publish"]
 
     # Enrich with explicit submission field configuration
     comp = enrich_competition_submission_config(comp)

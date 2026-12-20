@@ -425,10 +425,14 @@ def delete_cloudinary_asset_by_url(url: Optional[str]) -> bool:
         res = cloudinary.uploader.destroy(public_id, resource_type=resource_type, invalidate=True)
         if isinstance(res, dict) and res.get("result") == "ok":
             return True
-        # Retry as raw/video in case the fallback raw strategy stored it under raw
-        alt_type = "raw" if resource_type == "video" else "video"
-        res_alt = cloudinary.uploader.destroy(public_id, resource_type=alt_type, invalidate=True)
-        return isinstance(res_alt, dict) and res_alt.get("result") == "ok"
+        # Retry across alternate resource types in case fallback storage used raw/video/image
+        for alt_type in ("raw", "video", "image"):
+            if alt_type == resource_type:
+                continue
+            res_alt = cloudinary.uploader.destroy(public_id, resource_type=alt_type, invalidate=True)
+            if isinstance(res_alt, dict) and res_alt.get("result") == "ok":
+                return True
+        return False
     except Exception as exc:
         logger.warning(f"Failed deleting Cloudinary asset {public_id} ({resource_type}): {exc}")
         return False

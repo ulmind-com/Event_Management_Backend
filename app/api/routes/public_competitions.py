@@ -16,6 +16,7 @@ from app.services.competition_lifecycle import (
     dedupe_id_variants,
     ci_email_eq as _ci_email_eq,
     ci_email_in_query as _ci_email_in_query,
+    evaluate_voting_window,
 )
 from app.services.competition_round_service import (
     CompetitionRoundService,
@@ -370,7 +371,8 @@ async def get_public_competition_submissions(
     visible_subs = await competition_submission_collection.find(sub_query).sort("submitted_at", -1).to_list(length=5000)
 
     voter_email = await _get_optional_voter_email(authorization)
-    can_user_vote = bool(comp.get("audience_voting_enabled") and str(comp.get("voting_status", "OPEN")).upper() == "OPEN")
+    voting_eval = evaluate_voting_window(comp)
+    can_user_vote = bool(voting_eval["can_vote"])
     user_voted_targets: set[str] = set()
 
     if voter_email:
@@ -410,7 +412,13 @@ async def get_public_competition_submissions(
             "can_view_gallery": bool(is_gallery_published),
             "audience_voting_enabled": bool(comp.get("audience_voting_enabled", False)),
             "judge_scoring_enabled": bool(comp.get("judge_scoring_enabled", False)),
-            "voting_status": str(comp.get("voting_status", "CLOSED")),
+            "voting_status": voting_eval["effective_voting_status"],
+            "voting_duration_days": voting_eval["voting_duration_days"],
+            "voting_time": voting_eval["voting_duration_days"],
+            "voting_starts_at": voting_eval["voting_starts_at"],
+            "voting_ends_at": voting_eval["voting_ends_at"],
+            "voting_remaining_seconds": voting_eval["voting_remaining_seconds"],
+            "submissions_published_at": comp.get("submissions_published_at"),
             "can_vote": False,
             "can_user_vote": can_user_vote and bool(is_gallery_published),
             "total_submissions": 0,
@@ -534,8 +542,14 @@ async def get_public_competition_submissions(
         "can_view_gallery": True,
         "audience_voting_enabled": bool(comp.get("audience_voting_enabled", False)),
         "judge_scoring_enabled": bool(comp.get("judge_scoring_enabled", False)),
-        "voting_status": str(comp.get("voting_status", "CLOSED")),
-        "can_vote": bool(comp.get("audience_voting_enabled") and str(comp.get("voting_status", "OPEN")).upper() == "OPEN"),
+        "voting_status": voting_eval["effective_voting_status"],
+        "voting_duration_days": voting_eval["voting_duration_days"],
+        "voting_time": voting_eval["voting_duration_days"],
+        "voting_starts_at": voting_eval["voting_starts_at"],
+        "voting_ends_at": voting_eval["voting_ends_at"],
+        "voting_remaining_seconds": voting_eval["voting_remaining_seconds"],
+        "submissions_published_at": comp.get("submissions_published_at"),
+        "can_vote": bool(voting_eval["can_vote"]),
         "can_user_vote": can_user_vote,
         "total_submissions": len(entries),
         "total_votes": sum(vote_power_by_email.values()),
@@ -587,11 +601,17 @@ async def get_live_voting(user: dict = Depends(get_current_user)):
     
     res = []
     for c in comps:
+        v_eval = evaluate_voting_window(c)
+        if not v_eval["can_vote"]:
+            continue
         res.append({
             "competition_id": str(c["_id"]),
             "title": c.get("title"),
             "image_url": c.get("image_url"),
-            "voting_status": c.get("voting_status"),
+            "voting_status": v_eval["effective_voting_status"],
+            "voting_duration_days": v_eval["voting_duration_days"],
+            "voting_starts_at": v_eval["voting_starts_at"],
+            "voting_ends_at": v_eval["voting_ends_at"],
             "audience_voting_enabled": True
         })
     return res
@@ -607,11 +627,9 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
     if not comp:
         raise HTTPException(status_code=404, detail="Competition not found")
     
-    if not comp.get("audience_voting_enabled"):
-        raise HTTPException(status_code=400, detail="Audience voting is not enabled for this competition.")
-
-    if str(comp.get("voting_status", "OPEN")).upper() != "OPEN":
-        raise HTTPException(status_code=400, detail="Voting is currently closed.")
+    voting_eval = evaluate_voting_window(comp)
+    if not voting_eval["can_vote"]:
+        raise HTTPException(status_code=400, detail=voting_eval["reason"])
 
     comp_id_str = str(comp["_id"])
     comp_id_match = [comp_id_str, comp_id]

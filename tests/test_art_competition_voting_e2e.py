@@ -247,7 +247,11 @@ async def test_art_competition_end_to_end_publish_gallery_and_vote_only_selectio
             assert r_vote_before.status_code == 400
             assert "not been published" in r_vote_before.json()["detail"].lower()
 
-            # ── 6. Admin Publishes Submissions for Public Viewing & Voting ──
+            # ── 6. Admin Publishes Submissions (only allowed AFTER registration_deadline passes) ──
+            await competition_collection.update_one(
+                {"_id": ObjectId(comp_id)},
+                {"$set": {"registration_deadline": (now - timedelta(minutes=5)).isoformat()}},
+            )
             r_pub_action = await ac.post(
                 f"/api/admin/advanced-competitions/{comp_id}/submissions/publish",
                 json={"open_voting": True, "publish_competition": True},

@@ -206,6 +206,34 @@ class CompetitionRegisterReq(BaseModel):
     dob: Optional[str] = None
     age: Optional[int] = None
 
+def _normalize_voting_duration_aliases(data: Any) -> Any:
+    """Normalizes voting duration aliases (voting_time, voting_days, etc.) into voting_duration_days."""
+    if not isinstance(data, dict):
+        return data
+    raw_v = None
+    for k in (
+        "voting_duration_days",
+        "voting_time",
+        "voting_time_days",
+        "voting_days",
+        "voting_period_days",
+        "voting_duration",
+    ):
+        if data.get(k) is not None and str(data.get(k)).strip() != "":
+            raw_v = data.get(k)
+            break
+    if raw_v is not None:
+        days = float(raw_v)
+        if days < 0:
+            raise ValueError("Voting duration days cannot be negative.")
+        data["voting_duration_days"] = days
+        data["voting_time"] = days
+    elif "voting_time" in data and (data["voting_time"] is None or str(data["voting_time"]).strip() == ""):
+        data["voting_duration_days"] = None
+        data["voting_time"] = None
+    return data
+
+
 class CompetitionCreateReq(BaseModel):
     title: str = Field(..., min_length=3)
     description: str
@@ -239,6 +267,18 @@ class CompetitionCreateReq(BaseModel):
     judge_scoring_enabled: bool = False
     audience_vote_weight: float = 0.0
     judge_score_weight: float = 0.0
+    voting_duration_days: Optional[float] = Field(
+        None,
+        ge=0.0,
+        description="Number of days normal users can vote AFTER submissions are published (e.g. 3).",
+    )
+    voting_time: Optional[float] = Field(
+        None,
+        ge=0.0,
+        description="Alias for voting_duration_days (voting window duration in days after publishing).",
+    )
+    voting_starts_at: Optional[datetime] = None
+    voting_ends_at: Optional[datetime] = None
     
     rules: Optional[CompetitionRules] = None
     venue: Optional[str] = None
@@ -264,6 +304,11 @@ class CompetitionCreateReq(BaseModel):
     result_status: Optional[str] = None
     voting_status: Optional[str] = None
     judging_status: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_voting_time(cls, data: Any):
+        return _normalize_voting_duration_aliases(data)
 
     @field_validator("image_url", "card_image_url", "banner_url", "banner_image_url", "share_image_url", mode="before")
     @classmethod
@@ -303,6 +348,10 @@ class CompetitionUpdateReq(BaseModel):
     judge_scoring_enabled: Optional[bool] = None
     audience_vote_weight: Optional[float] = None
     judge_score_weight: Optional[float] = None
+    voting_duration_days: Optional[float] = Field(None, ge=0.0)
+    voting_time: Optional[float] = Field(None, ge=0.0)
+    voting_starts_at: Optional[datetime] = None
+    voting_ends_at: Optional[datetime] = None
     
     rules: Optional[CompetitionRules] = None
     venue: Optional[str] = None
@@ -328,6 +377,11 @@ class CompetitionUpdateReq(BaseModel):
     result_status: Optional[str] = None
     voting_status: Optional[str] = None
     judging_status: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_voting_time(cls, data: Any):
+        return _normalize_voting_duration_aliases(data)
 
     @field_validator("image_url", "card_image_url", "banner_url", "banner_image_url", "share_image_url", mode="before")
     @classmethod
@@ -431,6 +485,32 @@ class SubmissionPublishReq(BaseModel):
     publish_competition: bool = Field(
         True,
         description="If True, ensures the competition itself is marked is_published=True so public users can see it."
+    )
+    voting_duration_days: Optional[float] = Field(
+        None,
+        ge=0.0,
+        description="Optional override for number of voting days after publishing. Defaults to competition's voting_duration_days / voting_time."
+    )
+    voting_time: Optional[float] = Field(
+        None,
+        ge=0.0,
+        description="Alias for voting_duration_days."
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_voting_time(cls, data: Any):
+        return _normalize_voting_duration_aliases(data)
+
+
+class SubmissionMediaDeleteReq(BaseModel):
+    submission_ids: Optional[List[str]] = Field(
+        None,
+        description="Specific submission IDs whose uploaded Cloudinary media should be deleted. If omitted/empty and delete_all=True, clears all uploaded media for this competition."
+    )
+    delete_all: bool = Field(
+        True,
+        description="Delete all uploaded submission media in this competition from Cloudinary when submission_ids is omitted."
     )
 
 

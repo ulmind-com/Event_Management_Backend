@@ -32,6 +32,7 @@ from app.schemas.competition import (
     SubmissionStatus,
     SubmissionPublishReq,
     SubmissionStatusUpdateReq,
+    SubmissionMediaDeleteReq,
     FinalizeByVotesReq,
     parse_age_limit,
 )
@@ -72,6 +73,9 @@ def _invalidate_comp_public_caches(comp_id: str) -> None:
 from app.services.audit import log_admin_action
 from app.services.competition_lifecycle import (
     evaluate_competition_registration_status,
+    evaluate_submission_publish_eligibility,
+    evaluate_voting_window,
+    parse_to_utc,
     safe_object_id,
 )
 from app.services.competition_submission_config import (
@@ -82,7 +86,25 @@ from app.services.competition_stage_service import CompetitionStageService
 from app.services.competition_round_service import CompetitionRoundService
 from app.schemas.round import RoundsConfigureReq, RoundUpdateReq, AdvanceContestantsReq
 from app.services.share_service import ShareService
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+
+
+def _enrich_admin_comp_voting_and_publish(comp: Dict[str, Any]) -> Dict[str, Any]:
+    """Hydrates voting duration/window and post-deadline submission publish eligibility."""
+    if not comp or not isinstance(comp, dict):
+        return comp
+    v_eval = evaluate_voting_window(comp)
+    p_eval = evaluate_submission_publish_eligibility(comp)
+    comp["voting_duration_days"] = v_eval["voting_duration_days"]
+    comp["voting_time"] = v_eval["voting_duration_days"]
+    comp["voting_starts_at"] = comp.get("voting_starts_at") or v_eval["voting_starts_at"]
+    comp["voting_ends_at"] = comp.get("voting_ends_at") or v_eval["voting_ends_at"]
+    comp["can_vote"] = v_eval["can_vote"]
+    comp["effective_voting_status"] = v_eval["effective_voting_status"]
+    comp["voting_remaining_seconds"] = v_eval["voting_remaining_seconds"]
+    comp["can_publish_submissions"] = p_eval["can_publish"]
+    comp["publish_blocked_reason"] = None if p_eval["can_publish"] else p_eval["reason"]
+    return comp
 
 def normalize_competition_categories(comp_dict: dict, default_fee: Optional[float] = None) -> dict:
     """
@@ -625,9 +647,18 @@ async def create_competition_with_media(
     # Normalize submission fields according to enabled options (file, video link, audio mp3)
     comp_dict = normalize_submission_settings(comp_dict, is_update=False)
 
+    # Ensure voting_duration_days and voting_time are synchronized on creation
+    raw_v_days = comp_dict.get("voting_duration_days")
+    if raw_v_days is None:
+        raw_v_days = comp_dict.get("voting_time")
+    if raw_v_days is not None:
+        comp_dict["voting_duration_days"] = float(raw_v_days)
+        comp_dict["voting_time"] = float(raw_v_days)
+
     res = await competition_collection.insert_one(comp_dict)
     comp_dict["_id"] = str(res.inserted_id)
     ShareService.enrich_competition(comp_dict)
+    _enrich_admin_comp_voting_and_publish(comp_dict)
     return comp_dict
 
 
@@ -725,6 +756,7 @@ async def list_competitions(
         c["_id"] = str(c["_id"])
         enrich_competition_submission_config(c)
         ShareService.enrich_competition(c)
+        _enrich_admin_comp_voting_and_publish(c)
     return comps
 
 @router.get("/{comp_id}")
@@ -740,6 +772,7 @@ async def get_competition(comp_id: str, admin: dict = Depends(get_current_admin)
     comp["_id"] = str(comp["_id"])
     comp = enrich_competition_submission_config(comp)
     ShareService.enrich_competition(comp)
+    _enrich_admin_comp_voting_and_publish(comp)
     return comp
 
 @router.patch("/{comp_id}")
@@ -854,7 +887,26 @@ async def update_competition(comp_id: str, req: CompetitionUpdateReq, admin: dic
             update_data["registration_status"] = "OPEN"
     elif "registration_status" in update_data and update_data["registration_status"]:
         update_data["is_registration_open"] = (update_data["registration_status"].strip().upper() == "OPEN")
-        
+
+    # Sync voting_duration_days / voting_time and update active window if already published
+    if "voting_duration_days" in update_data or "voting_time" in update_data:
+        v_days = update_data.get("voting_duration_days")
+        if v_days is None:
+            v_days = update_data.get("voting_time")
+        update_data["voting_duration_days"] = float(v_days) if v_days is not None else None
+        update_data["voting_time"] = float(v_days) if v_days is not None else None
+        existing_for_v = await competition_collection.find_one({"_id": c_id})
+        if existing_for_v and existing_for_v.get("submissions_published"):
+            starts_at = (
+                parse_to_utc(existing_for_v.get("voting_starts_at"))
+                or parse_to_utc(existing_for_v.get("submissions_published_at"))
+            )
+            if starts_at and v_days is not None and float(v_days) > 0:
+                ends_at = starts_at + timedelta(days=float(v_days))
+                update_data["voting_starts_at"] = starts_at
+                update_data["voting_ends_at"] = ends_at
+                update_data["voting_deadline"] = ends_at
+
     update_data["updated_at"] = datetime.now(timezone.utc)
     
     res = await competition_collection.update_one(
@@ -868,6 +920,8 @@ async def update_competition(comp_id: str, req: CompetitionUpdateReq, admin: dic
     if updated_comp:
         updated_comp["_id"] = str(updated_comp["_id"])
         updated_comp = enrich_competition_submission_config(updated_comp)
+        _enrich_admin_comp_voting_and_publish(updated_comp)
+    _invalidate_comp_public_caches(str(comp_id))
         
     return {
         "message": "Competition updated successfully",
@@ -2260,6 +2314,11 @@ async def list_competition_participants(
             "submission": sub,
             "artwork_url": sub.get("artwork_url", "") if sub else "",
             "primary_image_url": sub.get("primary_image_url", "") if sub else "",
+            "submission_url": sub.get("submission_url", "") if sub else "",
+            "video_url": sub.get("video_url") if sub else None,
+            "image_urls": sub.get("image_urls", []) if sub else [],
+            "media_type": sub.get("media_type", "none") if sub else "none",
+            "media_files": sub.get("media_files", []) if sub else [],
             "stage_status": str(reg_stage_status),
             "is_current_performer": is_on_stage,
             "stage_order": int(r.get("stage_order", 0) or 0),
@@ -2276,6 +2335,9 @@ async def list_competition_participants(
     present_total = sum(1 for r in all_regs if r.get("is_present") or r.get("attendance_status") == "PRESENT")
     absent_total = max(0, len(all_regs) - present_total)
 
+    pub_elig = evaluate_submission_publish_eligibility(comp)
+    v_eval = evaluate_voting_window(comp)
+
     return {
         "competition_id": str(comp_id),
         "competition_title": comp.get("title", "Competition"),
@@ -2291,6 +2353,14 @@ async def list_competition_participants(
         "pending_payment_count": pending_count,
         "submissions_count": total_submissions,
         "submissions_published": bool(comp.get("submissions_published", False)),
+        "can_publish_submissions": pub_elig["can_publish"],
+        "publish_blocked_reason": None if pub_elig["can_publish"] else pub_elig["reason"],
+        "registration_deadline": pub_elig["registration_deadline"],
+        "voting_duration_days": v_eval["voting_duration_days"],
+        "voting_time": v_eval["voting_duration_days"],
+        "voting_starts_at": v_eval["voting_starts_at"],
+        "voting_ends_at": v_eval["voting_ends_at"],
+        "can_vote_now": v_eval["can_vote"],
         "total_fees_collected": total_fees,
         "online_total": online_total,
         "online_paid": online_paid,
@@ -2441,6 +2511,7 @@ async def list_competition_submissions_admin(
             "media_url": s.get("media_url") or primary_url,
             "status": str(s.get("status") or "SUBMITTED"),
             "is_published_for_voting": bool(s.get("is_published_for_voting", False)),
+            "media_deleted": bool(s.get("media_deleted", False)),
             "payment_status": str(reg.get("payment_status") or "PAID"),
             "fee_paid": float(reg.get("fee", 0.0) or 0.0),
             "audience_votes": vote_power_by_email.get(em, 0),
@@ -2456,6 +2527,9 @@ async def list_competition_submissions_admin(
     submitted_cnt = sum(1 for x in all_comp_subs if str(x.get("status")).upper() == "SUBMITTED")
     rejected_cnt = sum(1 for x in all_comp_subs if str(x.get("status")).upper() == "REJECTED")
     published_cnt = sum(1 for x in all_comp_subs if x.get("is_published_for_voting") is True)
+    media_deleted_cnt = sum(1 for x in all_comp_subs if x.get("media_deleted") is True)
+    pub_elig = evaluate_submission_publish_eligibility(comp)
+    v_eval = evaluate_voting_window(comp)
 
     paged_subs = enriched_subs[skip : skip + limit]
     return {
@@ -2463,9 +2537,18 @@ async def list_competition_submissions_admin(
         "competition_title": comp.get("title", "Competition"),
         "is_published": bool(comp.get("is_published", False)),
         "submissions_published": bool(comp.get("submissions_published", False)),
+        "can_publish_submissions": pub_elig["can_publish"],
+        "publish_blocked_reason": None if pub_elig["can_publish"] else pub_elig["reason"],
+        "registration_deadline": pub_elig["registration_deadline"],
+        "voting_duration_days": v_eval["voting_duration_days"],
+        "voting_time": v_eval["voting_duration_days"],
+        "voting_starts_at": v_eval["voting_starts_at"],
+        "voting_ends_at": v_eval["voting_ends_at"],
+        "voting_remaining_seconds": v_eval["voting_remaining_seconds"],
+        "can_vote_now": v_eval["can_vote"],
         "judge_scoring_enabled": bool(comp.get("judge_scoring_enabled", False)),
         "audience_voting_enabled": bool(comp.get("audience_voting_enabled", False)),
-        "voting_status": str(comp.get("voting_status", "CLOSED")),
+        "voting_status": v_eval["effective_voting_status"],
         "judging_status": str(comp.get("judging_status", "CLOSED")),
         "total_registered": len(all_regs),
         "confirmed_participants_count": len(confirmed_regs),
@@ -2476,6 +2559,7 @@ async def list_competition_submissions_admin(
         "submitted_pending_count": submitted_cnt,
         "published_submissions_count": published_cnt,
         "rejected_submissions_count": rejected_cnt,
+        "media_deleted_count": media_deleted_cnt,
         "total_votes": sum(vote_power_by_email.values()),
         "skip": skip,
         "limit": limit,
@@ -2490,10 +2574,10 @@ async def publish_competition_submissions(
     admin: dict = Depends(get_current_admin),
 ):
     """
-    Admin publishes submitted artworks/pictures so normal website users can view them and vote.
-    - If submission_ids is provided, publishes those specific entries.
-    - Otherwise, publishes all valid (SUBMITTED / APPROVED) submissions in the competition.
-    - Automatically ensures competition & audience voting can be opened if requested.
+    Admin publishes submitted artworks/pictures/videos so normal website users can view them and vote.
+    - Enforces that publishing is allowed ONLY AFTER registration_deadline has passed.
+    - When `submission_ids` is omitted/empty, publishes ALL valid (SUBMITTED / APPROVED / COMPLETED) submissions ("Publish All").
+    - Automatically computes & starts the public voting window from publish time for `voting_duration_days` (`voting_time`) days if configured.
     """
     c_oid = safe_object_id(comp_id)
     comp = await competition_collection.find_one({"_id": c_oid}) if c_oid else None
@@ -2502,9 +2586,13 @@ async def publish_competition_submissions(
     if not comp:
         raise HTTPException(status_code=404, detail="Competition not found")
 
+    now = datetime.now(timezone.utc)
+    pub_elig = evaluate_submission_publish_eligibility(comp, now=now)
+    if not pub_elig["can_publish"]:
+        raise HTTPException(status_code=400, detail=pub_elig["reason"])
+
     comp_match = _build_comp_match(comp_id, comp)
     body = req or SubmissionPublishReq()
-    now = datetime.now(timezone.utc)
     admin_email = admin.get("email") or "admin"
 
     sub_filter: Dict[str, Any] = {
@@ -2547,13 +2635,34 @@ async def publish_competition_submissions(
         comp_update["audience_voting_enabled"] = True
         comp_update["voting_status"] = "OPEN"
 
+    # Compute voting window starting at publish time if voting_duration_days / voting_time is set
+    effective_v_days = (
+        body.voting_duration_days
+        if body.voting_duration_days is not None
+        else (
+            comp.get("voting_duration_days")
+            if comp.get("voting_duration_days") is not None
+            else comp.get("voting_time")
+        )
+    )
+    voting_starts_at_iso: Optional[str] = None
+    voting_ends_at_iso: Optional[str] = None
+    if effective_v_days is not None and float(effective_v_days) > 0:
+        v_days_val = float(effective_v_days)
+        ends_at = now + timedelta(days=v_days_val)
+        comp_update["voting_duration_days"] = v_days_val
+        comp_update["voting_time"] = v_days_val
+        comp_update["voting_starts_at"] = now
+        comp_update["voting_ends_at"] = ends_at
+        comp_update["voting_deadline"] = ends_at
+        voting_starts_at_iso = now.isoformat()
+        voting_ends_at_iso = ends_at.isoformat()
+
     await competition_collection.update_one({"_id": comp["_id"]}, {"$set": comp_update})
 
     comp_id_str = str(comp["_id"])
-    FastCache.delete(f"pub_gallery_{comp_id_str}")
-    FastCache.delete(f"pub_gallery_{comp_id}")
-    FastCache.delete(f"pub_lb_{comp_id_str}")
-    FastCache.delete(f"pub_lb_{comp_id}")
+    _invalidate_comp_public_caches(comp_id_str)
+    _invalidate_comp_public_caches(str(comp_id))
 
     try:
         await ws_manager.broadcast_to_competition(comp_id_str, {
@@ -2563,6 +2672,8 @@ async def publish_competition_submissions(
             "submissions_published": True,
             "published_count": upd_res.modified_count,
             "voting_status": comp_update.get("voting_status", comp.get("voting_status")),
+            "voting_starts_at": voting_starts_at_iso,
+            "voting_ends_at": voting_ends_at_iso,
             "timestamp": now.isoformat(),
         })
     except Exception:
@@ -2573,7 +2684,12 @@ async def publish_competition_submissions(
         "publish_competition_submissions",
         "competition",
         comp_id_str,
-        metadata={"published_count": upd_res.modified_count, "open_voting": body.open_voting},
+        metadata={
+            "published_count": upd_res.modified_count,
+            "open_voting": body.open_voting,
+            "voting_duration_days": effective_v_days,
+            "voting_ends_at": voting_ends_at_iso,
+        },
     )
 
     total_pub = await competition_submission_collection.count_documents({
@@ -2589,6 +2705,10 @@ async def publish_competition_submissions(
         "newly_published_count": upd_res.modified_count,
         "total_published_submissions": total_pub,
         "voting_status": comp_update.get("voting_status", comp.get("voting_status")),
+        "voting_duration_days": float(effective_v_days) if effective_v_days is not None else None,
+        "voting_time": float(effective_v_days) if effective_v_days is not None else None,
+        "voting_starts_at": voting_starts_at_iso,
+        "voting_ends_at": voting_ends_at_iso,
     }
 
 
@@ -2686,12 +2806,19 @@ async def update_single_submission_status(
                 upd["rejection_reason"] = req.rejection_reason
 
     if req.is_published_for_voting is not None:
+        if bool(req.is_published_for_voting):
+            pub_elig = evaluate_submission_publish_eligibility(comp, now=now)
+            if not pub_elig["can_publish"]:
+                raise HTTPException(status_code=400, detail=pub_elig["reason"])
         upd["is_published_for_voting"] = bool(req.is_published_for_voting)
         if req.is_published_for_voting:
             upd.setdefault("status", "APPROVED")
             upd["published_at"] = now
             upd["published_by"] = admin_email
     elif upd.get("status") == "APPROVED" and req.is_published_for_voting is None:
+        pub_elig = evaluate_submission_publish_eligibility(comp, now=now)
+        if not pub_elig["can_publish"]:
+            raise HTTPException(status_code=400, detail=pub_elig["reason"])
         upd["is_published_for_voting"] = True
         upd["published_at"] = now
         upd["published_by"] = admin_email
@@ -2702,14 +2829,25 @@ async def update_single_submission_status(
     await competition_submission_collection.update_one({"_id": sub["_id"]}, {"$set": upd})
 
     if upd.get("is_published_for_voting"):
-        await competition_collection.update_one(
-            {"_id": comp["_id"]},
-            {"$set": {"submissions_published": True, "gallery_published": True, "updated_at": now}},
-        )
+        comp_pub_set: Dict[str, Any] = {
+            "submissions_published": True,
+            "gallery_published": True,
+            "public_voting_gallery_enabled": True,
+            "updated_at": now,
+        }
+        if not comp.get("submissions_published_at"):
+            comp_pub_set["submissions_published_at"] = now
+            v_days = comp.get("voting_duration_days") if comp.get("voting_duration_days") is not None else comp.get("voting_time")
+            if v_days is not None and float(v_days) > 0 and not comp.get("voting_ends_at"):
+                comp_pub_set["voting_starts_at"] = now
+                ends_at = now + timedelta(days=float(v_days))
+                comp_pub_set["voting_ends_at"] = ends_at
+                comp_pub_set["voting_deadline"] = ends_at
+        await competition_collection.update_one({"_id": comp["_id"]}, {"$set": comp_pub_set})
 
     comp_id_str = str(comp["_id"])
-    FastCache.delete(f"pub_gallery_{comp_id_str}")
-    FastCache.delete(f"pub_gallery_{comp_id}")
+    _invalidate_comp_public_caches(comp_id_str)
+    _invalidate_comp_public_caches(str(comp_id))
 
     return {
         "success": True,
@@ -2718,6 +2856,235 @@ async def update_single_submission_status(
         "is_published_for_voting": upd.get("is_published_for_voting", sub.get("is_published_for_voting", False)),
         "message": "Submission status updated successfully.",
     }
+
+
+def _collect_cloudinary_media_urls(doc: Dict[str, Any]) -> set[str]:
+    """Extracts unique Cloudinary HTTP(S) media URLs stored on a submission/registration document."""
+    found: set[str] = set()
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str):
+            u = val.strip()
+            if u.startswith(("http://", "https://")) and "res.cloudinary.com/" in u:
+                found.add(u)
+        elif isinstance(val, list):
+            for item in val:
+                _add(item)
+        elif isinstance(val, dict):
+            for v in val.values():
+                _add(v)
+
+    for key in (
+        "files",
+        "media_files",
+        "image_urls",
+        "primary_image_url",
+        "artwork_url",
+        "image_url",
+        "video_url",
+        "audio_url",
+        "submission_url",
+        "media_url",
+        "file_url",
+    ):
+        if key in doc:
+            _add(doc.get(key))
+    return found
+
+
+async def _delete_competition_submission_media_assets(
+    comp_id: str,
+    target_submission_ids: Optional[List[str]],
+    admin_email: str,
+) -> Dict[str, Any]:
+    """
+    Deletes ONLY uploaded submission media files (pictures/videos/audio) from Cloudinary storage
+    and clears their URLs from DB, freeing Cloudinary storage while preserving participant
+    registrations, payments, votes, and scores.
+    """
+    c_oid = safe_object_id(comp_id)
+    comp = await competition_collection.find_one({"_id": c_oid}) if c_oid else None
+    if not comp:
+        comp = await competition_collection.find_one({"$or": [{"_id": str(comp_id)}, {"id": str(comp_id)}]})
+    if not comp:
+        raise HTTPException(status_code=404, detail="Competition not found")
+
+    comp_match = _build_comp_match(comp_id, comp)
+    comp_id_str = str(comp["_id"])
+    now = datetime.now(timezone.utc)
+
+    sub_query: Dict[str, Any] = {"competition_id": {"$in": comp_match}}
+    if target_submission_ids:
+        target_oids = [ObjectId(x) for x in target_submission_ids if ObjectId.is_valid(str(x))]
+        target_strs = [str(x).strip() for x in target_submission_ids if str(x).strip()]
+        sub_query["$or"] = [
+            {"_id": {"$in": target_oids}},
+            {"_id": {"$in": target_strs}},
+            ci_email_in_query(target_strs, field="user_email"),
+        ]
+
+    target_subs = await competition_submission_collection.find(sub_query).to_list(length=5000)
+    cloudinary_urls: set[str] = set()
+    affected_emails: set[str] = set()
+    affected_sub_ids: List[str] = []
+
+    for sub in target_subs:
+        cloudinary_urls.update(_collect_cloudinary_media_urls(sub))
+        if sub.get("user_email"):
+            affected_emails.add(str(sub["user_email"]).strip().lower())
+        affected_sub_ids.append(str(sub["_id"]))
+
+    # Clear media fields on matching submissions (preserve registration/votes/scores)
+    cleared_submissions = 0
+    if target_subs:
+        sub_ids_obj = [s["_id"] for s in target_subs]
+        upd_sub = await competition_submission_collection.update_many(
+            {"_id": {"$in": sub_ids_obj}},
+            {
+                "$set": {
+                    "files": {},
+                    "image_urls": [],
+                    "media_files": [],
+                    "primary_image_url": None,
+                    "artwork_url": None,
+                    "image_url": None,
+                    "video_url": None,
+                    "youtube_url": None,
+                    "audio_url": None,
+                    "submission_url": None,
+                    "media_url": None,
+                    "media_type": "none",
+                    "media_deleted": True,
+                    "media_deleted_at": now,
+                    "media_deleted_by": admin_email,
+                    "is_published_for_voting": False,
+                    "updated_at": now,
+                }
+            },
+        )
+        cleared_submissions = upd_sub.modified_count
+
+    # Also clear mirrored media URLs on registration records for those contestants
+    cleared_registrations = 0
+    if affected_emails or not target_submission_ids:
+        reg_filter: Dict[str, Any] = {"competition_id": {"$in": comp_match}}
+        if target_submission_ids and affected_emails:
+            reg_filter.update(ci_email_in_query(list(affected_emails), field="user_email"))
+        regs = await competition_registration_collection.find(reg_filter).to_list(length=5000)
+        for r in regs:
+            reg_urls = _collect_cloudinary_media_urls(r)
+            if reg_urls or any(r.get(k) for k in ("submission_url", "audio_url", "video_url", "artwork_url")):
+                cloudinary_urls.update(reg_urls)
+                await competition_registration_collection.update_one(
+                    {"_id": r["_id"]},
+                    {"$set": {
+                        "submission_url": None,
+                        "audio_url": None,
+                        "video_url": None,
+                        "artwork_url": None,
+                        "media_deleted": True,
+                        "media_deleted_at": now,
+                        "updated_at": now,
+                    }},
+                )
+                cleared_registrations += 1
+
+    # Clean live_stage URLs if no longer valid
+    if not target_submission_ids and isinstance(comp.get("live_stage"), dict):
+        ls = comp["live_stage"]
+        if isinstance(ls.get("current_performer"), dict):
+            cloudinary_urls.update(_collect_cloudinary_media_urls(ls["current_performer"]))
+        if isinstance(ls.get("lineup"), list):
+            for entry in ls["lineup"]:
+                if isinstance(entry, dict):
+                    cloudinary_urls.update(_collect_cloudinary_media_urls(entry))
+
+    # Delete assets from Cloudinary in parallel
+    valid_cloud_urls = sorted(cloudinary_urls)
+    deleted_cloudinary_assets = 0
+    if valid_cloud_urls:
+        results = await asyncio.gather(
+            *(asyncio.to_thread(delete_cloudinary_asset_by_url, url) for url in valid_cloud_urls),
+            return_exceptions=True,
+        )
+        deleted_cloudinary_assets = sum(1 for r in results if not isinstance(r, Exception) and bool(r))
+
+    _invalidate_comp_public_caches(comp_id_str)
+    _invalidate_comp_public_caches(str(comp_id))
+
+    await log_admin_action(
+        admin_email,
+        "delete_submission_cloudinary_media",
+        "competition",
+        comp_id_str,
+        metadata={
+            "cleared_submissions": cleared_submissions,
+            "cleared_registrations": cleared_registrations,
+            "cloudinary_urls_found": len(valid_cloud_urls),
+            "deleted_cloudinary_assets": deleted_cloudinary_assets,
+            "target_submission_ids": affected_sub_ids[:50],
+        },
+    )
+
+    return {
+        "success": True,
+        "competition_id": comp_id_str,
+        "cleared_submissions": cleared_submissions,
+        "cleared_registrations": cleared_registrations,
+        "cloudinary_urls_found": len(valid_cloud_urls),
+        "deleted_cloudinary_assets": deleted_cloudinary_assets,
+        "message": (
+            f"Deleted {deleted_cloudinary_assets} file(s) from Cloudinary storage across "
+            f"{cleared_submissions} submission(s). Participant registrations and votes remain preserved."
+        ),
+    }
+
+
+@router.delete("/{comp_id}/submissions/media")
+@router.post("/{comp_id}/submissions/delete-media")
+async def delete_competition_submission_media_bulk(
+    comp_id: str,
+    req: Optional[SubmissionMediaDeleteReq] = Body(None),
+    admin: dict = Depends(get_current_admin),
+):
+    """
+    Frees Cloudinary storage by deleting uploaded submission pictures/videos/audio
+    (either for specific `submission_ids` or all submissions in the competition).
+    """
+    body = req or SubmissionMediaDeleteReq()
+    target_ids = body.submission_ids if body.submission_ids else (None if body.delete_all else [])
+    if target_ids == []:
+        return {
+            "success": True,
+            "competition_id": comp_id,
+            "cleared_submissions": 0,
+            "cleared_registrations": 0,
+            "cloudinary_urls_found": 0,
+            "deleted_cloudinary_assets": 0,
+            "message": "No submissions selected for media deletion.",
+        }
+    return await _delete_competition_submission_media_assets(
+        comp_id=comp_id,
+        target_submission_ids=target_ids,
+        admin_email=admin.get("email") or "admin",
+    )
+
+
+@router.delete("/{comp_id}/submissions/{submission_id}/media")
+@router.post("/{comp_id}/submissions/{submission_id}/delete-media")
+async def delete_single_submission_media(
+    comp_id: str,
+    submission_id: str,
+    admin: dict = Depends(get_current_admin),
+):
+    """
+    Frees Cloudinary storage by deleting uploaded picture/video/audio media for one specific submission.
+    """
+    return await _delete_competition_submission_media_assets(
+        comp_id=comp_id,
+        target_submission_ids=[submission_id],
+        admin_email=admin.get("email") or "admin",
+    )
 
 
 @router.post("/{comp_id}/submissions/{submission_id}/publish")

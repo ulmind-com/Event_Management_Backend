@@ -18,7 +18,11 @@ from app.core.database import (
     seat_hold_collection,
 )
 from app.services.ticket import TicketService
-from app.services.competition_lifecycle import evaluate_competition_registration_status
+from app.services.competition_lifecycle import (
+    evaluate_competition_registration_status,
+    evaluate_submission_publish_eligibility,
+    evaluate_voting_window,
+)
 from app.services.competition_submission_config import enrich_competition_submission_config
 from app.services.share_service import ShareService
 from app.schemas.share import ShareLinkResponse
@@ -645,8 +649,16 @@ async def get_competition_activity(comp_id: str):
         comp["can_register"] = reg_eval["can_register"]
         comp["registration_reason"] = reg_eval["reason"]
         comp = enrich_competition_submission_config(comp)
-        if comp.get("audience_voting_enabled") and comp.get("voting_status") != "CLOSED":
-            comp["voting_status"] = "OPEN"
+        v_eval = evaluate_voting_window(comp)
+        p_eval = evaluate_submission_publish_eligibility(comp)
+        comp["voting_duration_days"] = v_eval["voting_duration_days"]
+        comp["voting_time"] = v_eval["voting_duration_days"]
+        comp["voting_starts_at"] = v_eval["voting_starts_at"]
+        comp["voting_ends_at"] = v_eval["voting_ends_at"]
+        comp["voting_remaining_seconds"] = v_eval["voting_remaining_seconds"]
+        comp["can_vote"] = v_eval["can_vote"]
+        comp["voting_status"] = v_eval["effective_voting_status"]
+        comp["can_publish_submissions"] = p_eval["can_publish"]
         from app.services.competition_round_service import is_public_leaderboard_enabled
         comp["score_visible_for_public"] = is_public_leaderboard_enabled(comp)
         ShareService.enrich_competition(comp)

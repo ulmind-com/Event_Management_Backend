@@ -22506,7 +22506,7 @@
           "admin-advanced-competitions"
         ],
         "summary": "Publish Competition Submissions",
-        "description": "Admin publishes submitted artworks/pictures so normal website users can view them and vote.\n- If submission_ids is provided, publishes those specific entries.\n- Otherwise, publishes all valid (SUBMITTED / APPROVED) submissions in the competition.\n- Automatically ensures competition & audience voting can be opened if requested.",
+        "description": "Admin publishes submitted artworks/pictures/videos so normal website users can view them and vote.\n- Enforces that publishing is allowed ONLY AFTER registration_deadline has passed.\n- When `submission_ids` is omitted/empty, publishes ALL valid (SUBMITTED / APPROVED / COMPLETED) submissions (\"Publish All\").\n- Automatically computes & starts the public voting window from publish time for `voting_duration_days` (`voting_time`) days if configured.",
         "operationId": "publish_competition_submissions_api_admin_advanced_competitions__comp_id__submissions_publish_post",
         "security": [
           {
@@ -22724,6 +22724,242 @@
             }
           }
         },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/advanced-competitions/{comp_id}/submissions/delete-media": {
+      "post": {
+        "tags": [
+          "admin-advanced-competitions"
+        ],
+        "summary": "Delete Competition Submission Media Bulk",
+        "description": "Frees Cloudinary storage by deleting uploaded submission pictures/videos/audio\n(either for specific `submission_ids` or all submissions in the competition).",
+        "operationId": "delete_competition_submission_media_bulk_api_admin_advanced_competitions__comp_id__submissions_delete_media_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SubmissionMediaDeleteReq"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Req"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/advanced-competitions/{comp_id}/submissions/media": {
+      "delete": {
+        "tags": [
+          "admin-advanced-competitions"
+        ],
+        "summary": "Delete Competition Submission Media Bulk",
+        "description": "Frees Cloudinary storage by deleting uploaded submission pictures/videos/audio\n(either for specific `submission_ids` or all submissions in the competition).",
+        "operationId": "delete_competition_submission_media_bulk_api_admin_advanced_competitions__comp_id__submissions_media_delete",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SubmissionMediaDeleteReq"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Req"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/advanced-competitions/{comp_id}/submissions/{submission_id}/delete-media": {
+      "post": {
+        "tags": [
+          "admin-advanced-competitions"
+        ],
+        "summary": "Delete Single Submission Media",
+        "description": "Frees Cloudinary storage by deleting uploaded picture/video/audio media for one specific submission.",
+        "operationId": "delete_single_submission_media_api_admin_advanced_competitions__comp_id__submissions__submission_id__delete_media_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          },
+          {
+            "name": "submission_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Submission Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/advanced-competitions/{comp_id}/submissions/{submission_id}/media": {
+      "delete": {
+        "tags": [
+          "admin-advanced-competitions"
+        ],
+        "summary": "Delete Single Submission Media",
+        "description": "Frees Cloudinary storage by deleting uploaded picture/video/audio media for one specific submission.",
+        "operationId": "delete_single_submission_media_api_admin_advanced_competitions__comp_id__submissions__submission_id__media_delete",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "comp_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Comp Id"
+            }
+          },
+          {
+            "name": "submission_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Submission Id"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -36615,6 +36851,56 @@
             "title": "Judge Score Weight",
             "default": 0.0
           },
+          "voting_duration_days": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Voting Duration Days",
+            "description": "Number of days normal users can vote AFTER submissions are published (e.g. 3)."
+          },
+          "voting_time": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Voting Time",
+            "description": "Alias for voting_duration_days (voting window duration in days after publishing)."
+          },
+          "voting_starts_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Voting Starts At"
+          },
+          "voting_ends_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Voting Ends At"
+          },
           "rules": {
             "anyOf": [
               {
@@ -37439,6 +37725,54 @@
               }
             ],
             "title": "Judge Score Weight"
+          },
+          "voting_duration_days": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Voting Duration Days"
+          },
+          "voting_time": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Voting Time"
+          },
+          "voting_starts_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Voting Starts At"
+          },
+          "voting_ends_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Voting Ends At"
           },
           "rules": {
             "anyOf": [
@@ -42365,6 +42699,33 @@
         "type": "object",
         "title": "SubmissionFormatConfig"
       },
+      "SubmissionMediaDeleteReq": {
+        "properties": {
+          "submission_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Submission Ids",
+            "description": "Specific submission IDs whose uploaded Cloudinary media should be deleted. If omitted/empty and delete_all=True, clears all uploaded media for this competition."
+          },
+          "delete_all": {
+            "type": "boolean",
+            "title": "Delete All",
+            "description": "Delete all uploaded submission media in this competition from Cloudinary when submission_ids is omitted.",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "SubmissionMediaDeleteReq"
+      },
       "SubmissionPublishReq": {
         "properties": {
           "submission_ids": {
@@ -42393,6 +42754,32 @@
             "title": "Publish Competition",
             "description": "If True, ensures the competition itself is marked is_published=True so public users can see it.",
             "default": true
+          },
+          "voting_duration_days": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Voting Duration Days",
+            "description": "Optional override for number of voting days after publishing. Defaults to competition's voting_duration_days / voting_time."
+          },
+          "voting_time": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Voting Time",
+            "description": "Alias for voting_duration_days."
           }
         },
         "type": "object",

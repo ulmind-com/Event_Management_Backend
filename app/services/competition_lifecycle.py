@@ -14,7 +14,7 @@ Any attempt to register is strictly prevented across ALL registration endpoints,
 and real-time status is queryable via public & admin APIs.
 """
 
-from datetime import datetime, timezone, date
+from datetime import datetime, timezone, date, timedelta
 from typing import Optional, Dict, Any, Tuple, List, Sequence
 from bson import ObjectId
 from fastapi import HTTPException
@@ -333,3 +333,122 @@ def ci_email_in_query(emails: Sequence[str], field: str = "email") -> Dict[str, 
     if not lowered:
         return {field: {"$in": []}}
     return {"$expr": {"$in": [{"$toLower": {"$ifNull": [f"${field}", ""]}}, lowered]}}
+
+
+def evaluate_submission_publish_eligibility(
+    comp: Optional[Dict[str, Any]],
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """
+    Enforces that submissions can only be published for public viewing and voting
+    AFTER the competition's registration deadline has passed.
+    """
+    if not comp or not isinstance(comp, dict):
+        return {
+            "can_publish": False,
+            "registration_deadline": None,
+            "reason": "Competition not found.",
+        }
+    now_utc = now if (now and now.tzinfo) else datetime.now(timezone.utc)
+    reg_deadline = parse_to_utc(
+        comp.get("registration_deadline")
+        or comp.get("registration_end_date")
+        or comp.get("reg_end_date")
+        or comp.get("registration_end_at")
+    )
+    if reg_deadline and now_utc < reg_deadline:
+        return {
+            "can_publish": False,
+            "registration_deadline": reg_deadline.isoformat(),
+            "reason": (
+                f"Submissions can only be published after the registration deadline "
+                f"({reg_deadline.isoformat()})."
+            ),
+        }
+    return {
+        "can_publish": True,
+        "registration_deadline": reg_deadline.isoformat() if reg_deadline else None,
+        "reason": "Registration deadline has passed; eligible to publish submissions.",
+    }
+
+
+def evaluate_voting_window(
+    comp: Optional[Dict[str, Any]],
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """
+    Evaluates whether public voting is currently open based on:
+      - audience_voting_enabled & voting_status
+      - voting_duration_days / voting_time counted from publish time (`submissions_published_at`)
+      - voting_starts_at & voting_ends_at / voting_deadline
+    """
+    if not comp or not isinstance(comp, dict):
+        return {
+            "can_vote": False,
+            "effective_voting_status": "CLOSED",
+            "voting_duration_days": None,
+            "voting_starts_at": None,
+            "voting_ends_at": None,
+            "voting_remaining_seconds": 0,
+            "is_window_expired": False,
+            "reason": "Competition not found.",
+        }
+
+    now_utc = now if (now and now.tzinfo) else datetime.now(timezone.utc)
+    audience_enabled = bool(comp.get("audience_voting_enabled", False))
+    raw_status = str(comp.get("voting_status") or ("OPEN" if audience_enabled else "CLOSED")).strip().upper()
+
+    raw_days = comp.get("voting_duration_days")
+    if raw_days is None:
+        raw_days = comp.get("voting_time")
+    v_days: Optional[float] = None
+    if raw_days is not None and str(raw_days).strip() != "":
+        try:
+            v_days = float(raw_days)
+        except (TypeError, ValueError):
+            v_days = None
+
+    published_at = parse_to_utc(comp.get("submissions_published_at"))
+    starts_at = parse_to_utc(comp.get("voting_starts_at"))
+    if starts_at is None and published_at is not None and v_days is not None and v_days > 0:
+        starts_at = published_at
+
+    ends_at = parse_to_utc(comp.get("voting_ends_at") or comp.get("voting_deadline"))
+    if ends_at is None and starts_at is not None and v_days is not None and v_days > 0:
+        ends_at = starts_at + timedelta(days=v_days)
+
+    is_expired = bool(ends_at is not None and now_utc > ends_at)
+    is_upcoming = bool(starts_at is not None and now_utc < starts_at)
+    remaining_secs = int(max(0, (ends_at - now_utc).total_seconds())) if ends_at is not None else None
+
+    if not audience_enabled:
+        can_vote = False
+        effective_status = "CLOSED"
+        reason = "Audience voting is not enabled for this competition."
+    elif raw_status != "OPEN":
+        can_vote = False
+        effective_status = raw_status
+        reason = "Voting is currently closed."
+    elif is_upcoming:
+        can_vote = False
+        effective_status = "UPCOMING"
+        reason = f"Voting has not started yet. Opens at {starts_at.isoformat()}."
+    elif is_expired:
+        can_vote = False
+        effective_status = "ENDED"
+        reason = f"Voting window has ended ({ends_at.isoformat()})."
+    else:
+        can_vote = True
+        effective_status = "OPEN"
+        reason = "Voting is open."
+
+    return {
+        "can_vote": can_vote,
+        "effective_voting_status": effective_status,
+        "voting_duration_days": v_days,
+        "voting_starts_at": starts_at.isoformat() if starts_at else None,
+        "voting_ends_at": ends_at.isoformat() if ends_at else None,
+        "voting_remaining_seconds": remaining_secs,
+        "is_window_expired": is_expired,
+        "reason": reason,
+    }

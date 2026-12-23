@@ -244,10 +244,13 @@ async def public_results(comp_id: str, category: Optional[str] = Query(None)):
         
     from app.core.database import db
     result_snapshots_collection = db["result_snapshots"]
-    snapshot = await result_snapshots_collection.find_one({
-        "$or": [{"competition_id": comp_id}, {"competition_id": str(comp["_id"])}],
-        "is_published": True
-    })
+    snapshot = await result_snapshots_collection.find_one(
+        {
+            "$or": [{"competition_id": comp_id}, {"competition_id": str(comp["_id"])}],
+            "is_published": True,
+        },
+        sort=[("calculated_at", -1)],
+    )
     
     if not snapshot:
         # Fall back to live multi-round / championship final ranking calculation
@@ -984,9 +987,15 @@ async def _calc_provisional_leaderboard(
             "category_leaderboards": {},
         }
 
-    # If officially published snapshot exists, return it
+    # If officially published snapshot exists, return the latest one
     if comp.get("result_status") == "PUBLISHED" or comp.get("results_published"):
-        snapshot = await db["result_snapshots"].find_one({"competition_id": comp_id, "is_published": True})
+        comp_id_variants = [str(comp_id), str(comp["_id"])]
+        if ObjectId.is_valid(str(comp["_id"])):
+            comp_id_variants.append(ObjectId(str(comp["_id"])))
+        snapshot = await db["result_snapshots"].find_one(
+            {"competition_id": {"$in": comp_id_variants}, "is_published": True},
+            sort=[("calculated_at", -1)],
+        )
         if snapshot and snapshot.get("leaderboard"):
             cat_lbs = snapshot.get("category_leaderboards") or {}
             all_cats = snapshot.get("categories") or list(cat_lbs.keys()) or [c.get("name") for c in comp.get("categories", []) if isinstance(c, dict) and c.get("name")]

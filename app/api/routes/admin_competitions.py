@@ -1303,17 +1303,39 @@ async def approve_results(comp_id: str, admin: dict = Depends(get_current_admin)
 async def publish_results(comp_id: str, admin: dict = Depends(get_current_admin)):
     """Publishes the approved leaderboard to the public and dispatches notifications."""
     from app.core.database import db
+    c_oid = safe_object_id(comp_id)
+    comp_doc = await competition_collection.find_one({"_id": c_oid}) if c_oid else None
+    if not comp_doc:
+        comp_doc = await competition_collection.find_one({"$or": [{"_id": str(comp_id)}, {"id": str(comp_id)}]})
+    if not comp_doc:
+        raise HTTPException(status_code=404, detail="Competition not found")
+
+    # For vote-only competitions (no judges), always recompute fresh vote rankings instead of publishing a stale snapshot.
+    if not comp_doc.get("judge_scoring_enabled") and comp_doc.get("audience_voting_enabled"):
+        return await finalize_competition_by_votes(
+            comp_id=comp_id,
+            req=FinalizeByVotesReq(top_n_winners=3, publish_results=True, close_voting=True),
+            admin=admin,
+        )
+
     result_snapshots = db["result_snapshots"]
-    
-    snapshot = await result_snapshots.find_one({"competition_id": comp_id, "is_approved": True})
+    comp_match = _build_comp_match(comp_id, comp_doc)
+    snapshot = await result_snapshots.find_one(
+        {"competition_id": {"$in": comp_match}, "is_approved": True},
+        sort=[("calculated_at", -1)],
+    )
     if snapshot:
+        await result_snapshots.update_many(
+            {"competition_id": {"$in": comp_match}, "_id": {"$ne": snapshot["_id"]}},
+            {"$set": {"is_published": False}},
+        )
         await result_snapshots.update_one(
             {"_id": snapshot["_id"]},
-            {"$set": {"is_published": True, "published_by": admin.get("email"), "published_at": datetime.now(timezone.utc)}}
+            {"$set": {"is_published": True, "published_by": admin.get("email"), "published_at": datetime.now(timezone.utc)}},
         )
 
     res = await competition_collection.update_one(
-        {"_id": ObjectId(comp_id)},
+        {"_id": comp_doc["_id"]},
         {"$set": {
             "result_status": "PUBLISHED",
             "results_published": True,
@@ -1394,6 +1416,14 @@ async def toggle_public_scores(
 
     current_val = bool(comp.get("score_visible_for_public", comp.get("results_published", False)))
     new_val = (not current_val) if enabled is None else bool(enabled)
+
+    if not new_val:
+        from app.core.database import db
+        comp_match = _build_comp_match(comp_id, comp)
+        await db["result_snapshots"].update_many(
+            {"competition_id": {"$in": comp_match}},
+            {"$set": {"is_published": False}},
+        )
 
     await competition_collection.update_one(
         {"_id": c_oid},
@@ -3178,7 +3208,11 @@ async def finalize_competition_by_votes(
 
     from app.core.database import db
     result_snapshots = db["result_snapshots"]
-    await result_snapshots.delete_many({"competition_id": {"$in": comp_match}, "is_published": False})
+    if body.publish_results:
+        # Remove all prior snapshots so stale 0-vote/outdated snapshots can never be served publicly.
+        await result_snapshots.delete_many({"competition_id": {"$in": comp_match}})
+    else:
+        await result_snapshots.delete_many({"competition_id": {"$in": comp_match}, "is_published": False})
 
     snapshot_doc = {
         "competition_id": comp_id_str,
@@ -3210,9 +3244,10 @@ async def finalize_competition_by_votes(
 
     await competition_collection.update_one({"_id": comp["_id"]}, {"$set": comp_set})
 
-    FastCache.delete(f"pub_lb_{comp_id_str}")
-    FastCache.delete(f"pub_lb_{comp_id}")
+    _invalidate_comp_public_caches(comp_id_str)
+    _invalidate_comp_public_caches(str(comp_id))
     FastCache.delete(f"pub_gallery_{comp_id_str}")
+    FastCache.delete(f"pub_gallery_{comp_id}")
 
     if body.publish_results:
         try:
@@ -3222,6 +3257,7 @@ async def finalize_competition_by_votes(
                 "competition_id": comp_id_str,
                 "ranking_mode": ranking_mode,
                 "results_published": True,
+                "score_visible_for_public": True,
                 "winners": winners,
                 "timestamp": now.isoformat(),
             })

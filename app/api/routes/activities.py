@@ -25,6 +25,7 @@ from app.services.competition_lifecycle import (
 )
 from app.services.competition_submission_config import enrich_competition_submission_config
 from app.services.share_service import ShareService
+from app.schemas.cms import enrich_event_fields
 from app.schemas.share import ShareLinkResponse
 
 router = APIRouter()
@@ -55,6 +56,7 @@ async def get_events(
         events = await event_collection.find(query).sort([("display_order", 1), ("updated_at", -1), ("created_at", -1)]).skip(skip).limit(limit).to_list(length=limit)
         for ev in events:
             ShareService.enrich_event(ev)
+            enrich_event_fields(ev)
         return clean_ids(events)
 
     ck = f"act_events_{skip}_{limit}_{search or ''}_{category or ''}"
@@ -71,6 +73,7 @@ async def get_events_by_category(
         by_category = {}
         for ev in events:
             ShareService.enrich_event(ev)
+            enrich_event_fields(ev)
             cats = [cat.get("name") for cat in ev.get("categories", []) if isinstance(cat, dict) and cat.get("name")]
             if not cats and ev.get("category"):
                 cats = [ev["category"]]
@@ -118,6 +121,7 @@ async def get_event_by_id(event_id: str):
         raise HTTPException(status_code=404, detail="Event not found")
     ev["_id"] = str(ev["_id"])
     ShareService.enrich_event(ev)
+    enrich_event_fields(ev)
     return ev
 
 class SeatHoldRequest(BaseModel):

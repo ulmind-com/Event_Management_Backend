@@ -327,10 +327,13 @@ async def get_public_settings():
 @router.get("/events/upcoming", tags=["public"])
 async def get_upcoming_events(skip: int = 0, limit: int = 10, search: Optional[str] = None):
     async def _f():
+        from app.schemas.cms import enrich_event_fields
         q = {"is_published": True, "is_visible": True, "is_deleted": {"$ne": True}}
         if search:
             q["title"] = {"$regex": search, "$options": "i"}
         docs = await event_collection.find(q).sort("display_order", 1).skip(skip).limit(limit).to_list(length=limit)
+        for d in docs:
+            enrich_event_fields(d)
         return clean_list(docs)
     ck = f"public_events_{skip}_{limit}_{search or ''}"
     return await FastCache.cached_or_fetch(ck, 20, _f)

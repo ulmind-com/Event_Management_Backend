@@ -1,4 +1,4 @@
-﻿from pydantic import BaseModel
+from pydantic import BaseModel
 from typing import Optional, List, Any
 
 # Generic schemas for returning activities
@@ -12,6 +12,10 @@ class EventRes(BaseModel):
     price: float
     capacity: int
     registered_count: int
+    you_should_know: Optional[str] = None
+    connect_with_us: Optional[Any] = None
+    terms_and_conditions: Optional[str] = None
+    cash_on_venue_enabled: bool = True
 
 class CompetitionRes(BaseModel):
     id: str

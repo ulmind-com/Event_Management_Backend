@@ -21,7 +21,8 @@ from app.schemas.cms import (
     TestimonialCreate, TestimonialUpdate, CourseCreate, CourseUpdate,
     TicketCreate, TicketUpdate, ContestPromotionCreate, ContestPromotionUpdate,
     AppPromotionUpdate, ImportantLinkCreate, ImportantLinkUpdate,
-    PublishToggle, VisibilityToggle, ReorderReq, ApprovalToggle,
+    PublishToggle, VisibilityToggle, ReorderReq, ApprovalToggle, CashOnVenueToggle,
+    is_cash_on_venue_enabled, enrich_event_fields,
     HomepageSectionItem, HomepageSectionsUpdateRequest, CreateCustomSectionRequest, UpdateSectionItemRequest,
 )
 from app.core.cache import FastCache
@@ -1195,7 +1196,21 @@ async def list_events(skip: int = 0, limit: int = 200, search: Optional[str] = N
     docs = await event_collection.find(q).sort([("updated_at", -1), ("created_at", -1), ("_id", -1)]).skip(skip).limit(limit).to_list(length=limit)
     for d in docs:
         ShareService.enrich_event(d)
+        enrich_event_fields(d)
     return clean_list(docs)
+
+@router.get("/events/{event_id}", tags=["admin-events"])
+async def get_admin_event(event_id: str, admin=Depends(get_current_admin)):
+    clean_eid = str(event_id).strip()
+    ev_ids: List[Any] = [clean_eid]
+    if ObjectId.is_valid(clean_eid):
+        ev_ids.append(ObjectId(clean_eid))
+    doc = await event_collection.find_one({"_id": {"$in": ev_ids}, "is_deleted": {"$ne": True}})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Event not found")
+    ShareService.enrich_event(doc)
+    enrich_event_fields(doc)
+    return clean(doc)
 
 @router.post("/events", tags=["admin-events"])
 async def create_event(data: EventCreate, admin=Depends(get_current_admin)):
@@ -1204,12 +1219,16 @@ async def create_event(data: EventCreate, admin=Depends(get_current_admin)):
     doc["created_at"] = datetime.now(timezone.utc)
     doc["created_by"] = admin["email"]
     doc = normalize_event_categories(doc)
+    enrich_event_fields(doc)
 
     result = await event_collection.insert_one(doc)
     event_id = str(result.inserted_id)
     await log_admin_action(admin["email"], "create", "event", event_id)
+    FastCache.delete("act_events_")
+    FastCache.delete("public_events_")
     doc["_id"] = event_id
     ShareService.enrich_event(doc)
+    enrich_event_fields(doc)
 
     # Auto-create initial ticket tiers if ticketing is enabled
     if doc.get("ticket_enabled", True):
@@ -1235,8 +1254,19 @@ async def create_event(data: EventCreate, admin=Depends(get_current_admin)):
     return doc
 
 @router.put("/events/{event_id}", tags=["admin-events"])
+@router.patch("/events/{event_id}", tags=["admin-events"])
 async def update_event(event_id: str, data: EventUpdate, admin=Depends(get_current_admin)):
-    update = {k: v for k, v in data.model_dump().items() if v is not None}
+    raw_dumped = data.model_dump(exclude_unset=True)
+    nullable_clear_keys = {"you_should_know", "terms_and_conditions", "connect_with_us"}
+    update = {
+        k: v for k, v in raw_dumped.items()
+        if (v is not None or k in nullable_clear_keys)
+    }
+    if "cash_on_venue_enabled" in update:
+        flag = bool(update["cash_on_venue_enabled"])
+        update["cash_on_venue_enabled"] = flag
+        update["cash_on_venue"] = flag
+        update["allow_cash_on_venue"] = flag
     update["updated_at"] = datetime.now(timezone.utc)
 
     clean_eid = str(event_id).strip()
@@ -1338,7 +1368,41 @@ async def update_event(event_id: str, data: EventUpdate, admin=Depends(get_curre
 
     if doc:
         ShareService.enrich_event(doc)
+        enrich_event_fields(doc)
+    FastCache.delete("act_events_")
+    FastCache.delete("public_events_")
     return clean(doc)
+
+@router.patch("/events/{event_id}/cash-on-venue", tags=["admin-events"])
+async def toggle_event_cash_on_venue(event_id: str, data: CashOnVenueToggle, admin=Depends(get_current_admin)):
+    """Enables or disables Cash on Venue payment for an event."""
+    clean_eid = str(event_id).strip()
+    ev_ids: List[Any] = [clean_eid]
+    if ObjectId.is_valid(clean_eid):
+        ev_ids.append(ObjectId(clean_eid))
+    flag = bool(data.cash_on_venue_enabled)
+    res = await event_collection.update_one(
+        {"_id": {"$in": ev_ids}, "is_deleted": {"$ne": True}},
+        {"$set": {
+            "cash_on_venue_enabled": flag,
+            "cash_on_venue": flag,
+            "allow_cash_on_venue": flag,
+            "updated_at": datetime.now(timezone.utc),
+        }},
+    )
+    if res.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Event not found")
+    await log_admin_action(admin["email"], "cash_on_venue_toggle", "event", clean_eid, metadata={"cash_on_venue_enabled": flag})
+    FastCache.delete("act_events_")
+    FastCache.delete("public_events_")
+    return {
+        "success": True,
+        "event_id": clean_eid,
+        "cash_on_venue_enabled": flag,
+        "cash_on_venue": flag,
+        "allow_cash_on_venue": flag,
+        "message": f"Cash on Venue {'enabled' if flag else 'disabled'} for this event.",
+    }
 
 @router.delete("/events/{event_id}", tags=["admin-events"])
 async def delete_event(event_id: str, admin=Depends(get_current_admin)):

@@ -11681,6 +11681,104 @@
       }
     },
     "/api/admin/events/{event_id}": {
+      "get": {
+        "tags": [
+          "admin-cms",
+          "admin-events"
+        ],
+        "summary": "Get Admin Event",
+        "operationId": "get_admin_event_api_admin_events__event_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "event_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Event Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "admin-cms",
+          "admin-events"
+        ],
+        "summary": "Update Event",
+        "operationId": "update_event_api_admin_events__event_id__patch",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "event_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Event Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EventUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
       "put": {
         "tags": [
           "admin-cms",
@@ -11758,6 +11856,63 @@
             }
           }
         ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/events/{event_id}/cash-on-venue": {
+      "patch": {
+        "tags": [
+          "admin-cms",
+          "admin-events"
+        ],
+        "summary": "Toggle Event Cash On Venue",
+        "description": "Enables or disables Cash on Venue payment for an event.",
+        "operationId": "toggle_event_cash_on_venue_api_admin_events__event_id__cash_on_venue_patch",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "event_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Event Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CashOnVenueToggle"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -36327,6 +36482,19 @@
         "type": "object",
         "title": "CashCollectReq"
       },
+      "CashOnVenueToggle": {
+        "properties": {
+          "cash_on_venue_enabled": {
+            "type": "boolean",
+            "title": "Cash On Venue Enabled"
+          }
+        },
+        "type": "object",
+        "required": [
+          "cash_on_venue_enabled"
+        ],
+        "title": "CashOnVenueToggle"
+      },
       "CertificateGenerateReq": {
         "properties": {
           "notify_participants": {
@@ -38138,6 +38306,56 @@
         "type": "object",
         "title": "CompleteProfileReq"
       },
+      "ConnectWithUs": {
+        "properties": {
+          "facebook": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Facebook"
+          },
+          "instagram": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Instagram"
+          },
+          "twitter": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Twitter"
+          },
+          "linkedin": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Linkedin"
+          }
+        },
+        "type": "object",
+        "title": "ConnectWithUs"
+      },
       "ContestPromotionCreate": {
         "properties": {
           "title": {
@@ -39336,6 +39554,43 @@
             "type": "integer",
             "title": "Display Order",
             "default": 0
+          },
+          "you_should_know": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "You Should Know"
+          },
+          "connect_with_us": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConnectWithUs"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "terms_and_conditions": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Terms And Conditions"
+          },
+          "cash_on_venue_enabled": {
+            "type": "boolean",
+            "title": "Cash On Venue Enabled",
+            "default": true
           }
         },
         "type": "object",
@@ -39593,6 +39848,49 @@
               }
             ],
             "title": "Display Order"
+          },
+          "you_should_know": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "You Should Know"
+          },
+          "connect_with_us": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConnectWithUs"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "terms_and_conditions": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Terms And Conditions"
+          },
+          "cash_on_venue_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cash On Venue Enabled"
           }
         },
         "type": "object",

@@ -6,6 +6,7 @@ from bson import ObjectId
 from app.api.deps import get_current_user
 from app.core.database import registration_collection, event_collection, competition_collection, course_collection
 from app.schemas.action import RegistrationReq
+from app.schemas.cms import is_cash_on_venue_enabled
 from datetime import datetime, timezone
 from app.services.competition_lifecycle import assert_registration_allowed
 
@@ -29,6 +30,17 @@ async def register_activity(req: RegistrationReq, current_user: dict = Depends(g
         elif existing.get("status") == "PENDING_PAYMENT":
             req_method = (getattr(req, "payment_method", None) or "ONLINE").strip().upper()
             if req_method in ["CASH", "OFFLINE"]:
+                if req.activity_type == "event" and float(existing.get("payable_amount", 0.0)) > 0.0:
+                    ev_doc = (
+                        await event_collection.find_one({"_id": ObjectId(req.activity_id)})
+                        if ObjectId.is_valid(req.activity_id)
+                        else await event_collection.find_one({"_id": req.activity_id})
+                    )
+                    if ev_doc and not is_cash_on_venue_enabled(ev_doc):
+                        raise HTTPException(
+                            status_code=400,
+                            detail="Cash on Venue payment is disabled for this event. Please pay online."
+                        )
                 await registration_collection.update_one(
                     {"_id": existing["_id"]},
                     {"$set": {
@@ -276,6 +288,11 @@ async def register_activity(req: RegistrationReq, current_user: dict = Depends(g
         if coins_applied > 0:
             await WalletService.commit_reserved_coins(order_ref)
     elif payment_method in ["CASH", "OFFLINE"]:
+        if req.activity_type == "event" and payable_amount > 0.0 and not is_cash_on_venue_enabled(activity):
+            raise HTTPException(
+                status_code=400,
+                detail="Cash on Venue payment is disabled for this event. Please pay online."
+            )
         # Cash on Venue / Spot participation: Registration completed, cash payment pending at event
         final_status = "CONFIRMED"
         payment_status = "PENDING"

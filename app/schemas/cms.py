@@ -1,6 +1,8 @@
-from pydantic import BaseModel, HttpUrl, field_validator
+from pydantic import BaseModel, HttpUrl, field_validator, model_validator
 from typing import Optional, List, Dict, Any
 from datetime import datetime
+from urllib.parse import urlparse
+import re
 
 def check_no_fake_cloudinary(v: Optional[str]) -> Optional[str]:
     if v and isinstance(v, str):
@@ -95,6 +97,178 @@ class EventCategory(BaseModel):
     capacity: Optional[int] = None
     description: Optional[str] = None
 
+class ConnectWithUs(BaseModel):
+    facebook: Optional[str] = None
+    instagram: Optional[str] = None
+    twitter: Optional[str] = None
+    linkedin: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_social_aliases(cls, data: Any):
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        alias_map = {
+            "facebook": ("facebook", "facebook_url", "fb", "fb_url"),
+            "instagram": ("instagram", "instagram_url", "ig", "ig_url"),
+            "twitter": ("twitter", "twitter_url", "x", "x_url"),
+            "linkedin": ("linkedin", "linkedin_url", "linked_in"),
+        }
+        for canonical, aliases in alias_map.items():
+            if out.get(canonical) is None:
+                for al in aliases:
+                    if al in out and out.get(al) is not None:
+                        out[canonical] = out.get(al)
+                        break
+        return out
+
+    @field_validator("facebook", "instagram", "twitter", "linkedin", mode="before")
+    @classmethod
+    def validate_social_url(cls, v: Any):
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("Social link must be a string URL.")
+        cleaned = v.strip()
+        if not cleaned:
+            return None
+        if cleaned.lower().startswith(("javascript:", "data:", "vbscript:")):
+            raise ValueError("Invalid URL scheme.")
+        if not cleaned.lower().startswith(("http://", "https://")):
+            cleaned = f"https://{cleaned}"
+        parsed = urlparse(cleaned)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc or "." not in parsed.netloc:
+            raise ValueError(f"Invalid social link URL: {v}")
+        return cleaned
+
+
+def _normalize_event_optional_fields(data: Any) -> Any:
+    """Normalizes optional event info aliases and cash-on-venue toggle aliases."""
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+
+    # 1. You Should Know (plain text)
+    for k in ("you_should_know", "youShouldKnow", "you_should_know_text", "good_to_know"):
+        if k in out:
+            raw = out[k]
+            if k != "you_should_know" and "you_should_know" not in out:
+                out["you_should_know"] = raw
+            break
+    if isinstance(out.get("you_should_know"), str):
+        s = out["you_should_know"].strip()
+        out["you_should_know"] = s if s else None
+
+    # 2. Terms & Conditions (plain text)
+    for k in ("terms_and_conditions", "termsAndConditions", "terms", "tnc"):
+        if k in out:
+            raw = out[k]
+            if k != "terms_and_conditions" and "terms_and_conditions" not in out:
+                out["terms_and_conditions"] = raw
+            break
+    if isinstance(out.get("terms_and_conditions"), str):
+        s = out["terms_and_conditions"].strip()
+        out["terms_and_conditions"] = s if s else None
+
+    # 3. Connect With Us (facebook, instagram, twitter, linkedin)
+    if "connect_with_us" not in out:
+        for k in ("connectWithUs", "social_links"):
+            if k in out and out[k] is not None:
+                out["connect_with_us"] = out[k]
+                break
+    flat_social = {}
+    for canonical, aliases in (
+        ("facebook", ("facebook_url", "facebook_link", "fb_url")),
+        ("instagram", ("instagram_url", "instagram_link", "ig_url")),
+        ("twitter", ("twitter_url", "twitter_link", "x_url")),
+        ("linkedin", ("linkedin_url", "linkedin_link")),
+    ):
+        for al in aliases:
+            if out.get(al) is not None and str(out.get(al)).strip():
+                flat_social[canonical] = out.get(al)
+                break
+    if flat_social:
+        existing_cwu = out.get("connect_with_us") if isinstance(out.get("connect_with_us"), dict) else {}
+        merged_cwu = {**flat_social, **existing_cwu}
+        out["connect_with_us"] = merged_cwu
+
+    # 4. Cash on Venue ON/OFF toggle
+    for k in (
+        "cash_on_venue_enabled",
+        "cash_on_venue",
+        "allow_cash_on_venue",
+        "is_cash_on_venue_enabled",
+        "cash_payment_enabled",
+        "cashOnVenue",
+    ):
+        if k in out and out[k] is not None:
+            val = out[k]
+            if isinstance(val, str):
+                val = val.strip().lower() not in ("false", "0", "no", "off", "")
+            else:
+                val = bool(val)
+            out["cash_on_venue_enabled"] = val
+            break
+
+    return out
+
+
+def is_cash_on_venue_enabled(event: Optional[Dict[str, Any]]) -> bool:
+    """
+    Returns True if Cash on Venue is enabled for the event.
+    Defaults to True for legacy events that predate the explicit toggle.
+    """
+    if not event or not isinstance(event, dict):
+        return True
+    for k in (
+        "cash_on_venue_enabled",
+        "cash_on_venue",
+        "allow_cash_on_venue",
+        "is_cash_on_venue_enabled",
+        "cash_payment_enabled",
+    ):
+        if event.get(k) is not None:
+            val = event[k]
+            if isinstance(val, str):
+                return val.strip().lower() not in ("false", "0", "no", "off", "")
+            return bool(val)
+    return True
+
+
+def enrich_event_fields(event: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Ensures every event document exposes consistent optional fields & cash-on-venue toggle."""
+    if not event or not isinstance(event, dict):
+        return event
+
+    if "you_should_know" not in event:
+        event["you_should_know"] = None
+    if "terms_and_conditions" not in event:
+        event["terms_and_conditions"] = None
+
+    raw_cwu = event.get("connect_with_us")
+    if isinstance(raw_cwu, dict):
+        event["connect_with_us"] = {
+            "facebook": raw_cwu.get("facebook"),
+            "instagram": raw_cwu.get("instagram"),
+            "twitter": raw_cwu.get("twitter"),
+            "linkedin": raw_cwu.get("linkedin"),
+        }
+    else:
+        event["connect_with_us"] = {
+            "facebook": None,
+            "instagram": None,
+            "twitter": None,
+            "linkedin": None,
+        }
+
+    cash_flag = is_cash_on_venue_enabled(event)
+    event["cash_on_venue_enabled"] = cash_flag
+    event["cash_on_venue"] = cash_flag
+    event["allow_cash_on_venue"] = cash_flag
+    return event
+
+
 class EventCreate(BaseModel):
     title: str
     description: str
@@ -118,6 +292,15 @@ class EventCreate(BaseModel):
     event_mode: Optional[str] = "OFFLINE"
     ticket_enabled: bool = False
     display_order: int = 0
+    you_should_know: Optional[str] = None
+    connect_with_us: Optional[ConnectWithUs] = None
+    terms_and_conditions: Optional[str] = None
+    cash_on_venue_enabled: bool = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_optional_fields(cls, data: Any):
+        return _normalize_event_optional_fields(data)
 
     @field_validator("image_url", "card_image_url", "banner_url", "banner_image_url", mode="before")
     @classmethod
@@ -147,11 +330,29 @@ class EventUpdate(BaseModel):
     event_mode: Optional[str] = None
     ticket_enabled: Optional[bool] = None
     display_order: Optional[int] = None
+    you_should_know: Optional[str] = None
+    connect_with_us: Optional[ConnectWithUs] = None
+    terms_and_conditions: Optional[str] = None
+    cash_on_venue_enabled: Optional[bool] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_optional_fields(cls, data: Any):
+        return _normalize_event_optional_fields(data)
 
     @field_validator("image_url", "card_image_url", "banner_url", "banner_image_url", mode="before")
     @classmethod
     def validate_image_url(cls, v):
         return check_no_fake_cloudinary(v)
+
+
+class CashOnVenueToggle(BaseModel):
+    cash_on_venue_enabled: bool
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_toggle(cls, data: Any):
+        return _normalize_event_optional_fields(data)
 
 # ── Live Events ──
 class LiveEventCreate(BaseModel):

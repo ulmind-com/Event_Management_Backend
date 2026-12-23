@@ -4,6 +4,7 @@ from bson import ObjectId
 from app.api.deps import get_current_user
 from app.core.database import booking_collection, ticket_collection, event_collection, issued_ticket_collection, seat_hold_collection
 from app.schemas.booking import BookingCreateReq, BookingResponse, BookingStatus, PaymentStatus
+from app.schemas.cms import is_cash_on_venue_enabled
 from app.services.payment import PaymentService
 from app.services.ticket import TicketService
 from app.core.idempotency import IdempotencyManager
@@ -430,6 +431,11 @@ async def create_booking(
         payment_method = (getattr(req, "payment_method", None) or "ONLINE").strip().upper()
         if payment_method not in ["ONLINE", "CASH", "OFFLINE"]:
             payment_method = "ONLINE"
+        if payment_method in ["CASH", "OFFLINE"] and total_amount > 0.0 and not is_cash_on_venue_enabled(event):
+            raise HTTPException(
+                status_code=400,
+                detail="Cash on Venue payment is disabled for this event. Please pay online."
+            )
 
         requested_seats = [str(s).strip().upper() for s in (getattr(req, "seats", None) or []) if str(s).strip()]
         if requested_seats:

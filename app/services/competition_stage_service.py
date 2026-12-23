@@ -38,6 +38,7 @@ from app.core.database import (
 )
 from app.core.websocket import ws_manager
 from app.services.competition_lifecycle import safe_object_id
+from app.services.audio_validator import ALLOWED_IMAGE_EXTENSIONS
 
 logger = logging.getLogger(__name__)
 
@@ -125,11 +126,8 @@ class CompetitionStageService:
             ".f4v", ".mxf", ".3gp", ".3gpp", ".3g2",
         )
         video_keywords = ("video", "dance", "performance", "clip", "reel")
-        image_exts = (
-            ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff", ".tif",
-            ".heic", ".heif", ".avif",
-        )
-        doc_exts = (".pdf", ".doc", ".docx", ".zip", ".rar", ".txt", ".ppt", ".pptx")
+        image_exts = tuple(sorted(ALLOWED_IMAGE_EXTENSIONS))
+        doc_exts = (".doc", ".docx", ".zip", ".rar", ".txt", ".ppt", ".pptx")
 
         def _add_media(label: str, raw_val: Any) -> None:
             if not isinstance(raw_val, str):

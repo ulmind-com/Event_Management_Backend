@@ -133,20 +133,113 @@ VIDEO_EXTENSIONS = STRICT_VIDEO_EXTENSIONS | {".webm", ".3gp", ".3gpp"}
 MAX_VIDEO_UPLOAD_MB = 95.0
 
 ALLOWED_IMAGE_EXTENSIONS = {
-    ".png",
+    # Standard & Web
     ".jpg",
     ".jpeg",
+    ".png",
     ".webp",
+    ".avif",
     ".gif",
     ".bmp",
+    ".ico",
+    ".icns",
+    ".wbmp",
+    ".jxl",
     ".tiff",
     ".tif",
+    # Mobile (iPhone / Android / Samsung)
     ".heic",
     ".heif",
-    ".avif",
+    ".dng",
+    # Camera RAW
+    ".cr2",
+    ".cr3",
+    ".nef",
+    ".nrw",
+    ".arw",
+    ".srf",
+    ".sr2",
+    ".raf",
+    ".orf",
+    ".rw2",
+    ".pef",
+    # Vector / Design / Art Documents
+    ".svg",
+    ".ai",
+    ".eps",
+    ".pdf",
+    ".fig",
+    ".psd",
+    ".psb",
+    ".xcf",
+    ".kra",
+    ".afphoto",
+    ".afdesign",
+    # HDR / 3D / Legacy
+    ".tga",
+    ".targa",
+    ".exr",
+    ".hdr",
 }
 
-WEB_UNSAFE_IMAGE_EXTENSIONS = {".svg", ".svgz"}
+MAX_IMAGE_UPLOAD_MB = 50.0
+
+ARCHIVE_ART_EXTENSIONS = {".kra", ".fig"}
+PDF_COMPAT_ART_EXTENSIONS = {".pdf", ".ai"}
+
+WEB_UNSAFE_IMAGE_EXTENSIONS = {".svgz"}
+
+_SVG_DANGEROUS_RE = re.compile(
+    r"(<\s*script\b|<\s*foreignobject\b|\bon[a-z]+\s*=|javascript\s*:|vbscript\s*:|data\s*:\s*text/html)",
+    re.IGNORECASE,
+)
+
+ALLOWED_ART_MIMES = {
+    "application/pdf",
+    "application/postscript",
+    "application/illustrator",
+    "application/eps",
+    "application/x-eps",
+    "application/photoshop",
+    "application/x-photoshop",
+    "image/vnd.adobe.photoshop",
+    "image/x-photoshop",
+    "image/x-xcf",
+    "application/x-krita",
+    "image/x-tga",
+    "image/x-targa",
+    "image/x-exr",
+    "image/vnd.radiance",
+    "image/x-canon-cr2",
+    "image/x-canon-cr3",
+    "image/x-nikon-nef",
+    "image/x-nikon-nrw",
+    "image/x-sony-arw",
+    "image/x-sony-srf",
+    "image/x-sony-sr2",
+    "image/x-fuji-raf",
+    "image/x-olympus-orf",
+    "image/x-panasonic-rw2",
+    "image/x-pentax-pef",
+    "image/x-adobe-dng",
+    "image/svg+xml",
+    "image/svg",
+    "image/jxl",
+    "image/heic",
+    "image/heif",
+    "image/heic-sequence",
+    "image/heif-sequence",
+    "image/avif",
+    "image/vnd.wap.wbmp",
+    "image/icns",
+    "image/x-icon",
+    "image/vnd.microsoft.icon",
+    "application/octet-stream",
+    "binary/octet-stream",
+    "application/x-unknown",
+    "application/zip",
+    "application/x-zip-compressed",
+}
 
 CONVERTIBLE_VIDEO_MIMES = {
     "video/mpeg",
@@ -404,34 +497,51 @@ class AudioValidator:
         cls,
         file_obj: UploadFile,
         field_name: str,
-        max_size_mb: float = 25.0,
+        max_size_mb: float = MAX_IMAGE_UPLOAD_MB,
     ) -> None:
         """
-        Validates image/artwork uploads safely across desktop & mobile browsers:
-        - Accepts PNG, JPG, JPEG, WEBP, GIF, BMP, TIFF, HEIC, HEIF, AVIF (including when reported as application/octet-stream).
-        - Explicitly rejects SVG/SVGZ (XSS risk), PDFs, executables, archives, HTML/XML, and non-image files.
+        Validates image/artwork uploads safely across desktop, iPhone, Android, Samsung,
+        camera RAW, vector/design tools, and WhatsApp downloads:
+        - Accepts all 42 art/image formats including JPG, JPEG, PNG, WEBP, AVIF, GIF,
+          HEIC, HEIF, DNG, CR2, CR3, NEF, NRW, ARW, SRF, SR2, RAF, ORF, RW2, PEF,
+          SVG (script-sanitized), AI, EPS, PDF, FIG, PSD, PSB, XCF, KRA, AFPHOTO,
+          AFDESIGN, TIFF, TIF, BMP, ICO, ICNS, TGA, TARGA, EXR, HDR, JXL, WBMP.
+        - Handles empty or generic mobile/WhatsApp MIME types (application/octet-stream).
+        - Blocks SVGZ, HTML/script payloads, unsafe SVG active content, executables, and
+          unrelated archive files.
         """
         filename = file_obj.filename or ""
         ext = os.path.splitext(filename)[1].lower()
         ct = (file_obj.content_type or "").split(";")[0].strip().lower()
 
-        if ext in WEB_UNSAFE_IMAGE_EXTENSIONS or ct in ("image/svg+xml", "image/svg"):
+        if ext in WEB_UNSAFE_IMAGE_EXTENSIONS:
             raise HTTPException(
                 status_code=400,
-                detail=f"SVG images are blocked for security reasons on '{field_name}'. Please upload PNG, JPG, WEBP, HEIC, AVIF, TIFF, BMP, or GIF.",
+                detail=f"Compressed SVGZ files are blocked for security reasons on '{field_name}'. Please upload SVG, PNG, JPG, WEBP, HEIC, PSD, PDF, or another supported art format.",
             )
 
+        is_svg = ext == ".svg" or ct in ("image/svg+xml", "image/svg")
         is_allowed_ext = ext in ALLOWED_IMAGE_EXTENSIONS
-        is_allowed_ct = ct.startswith("image/") and "svg" not in ct
+        is_allowed_ct = ct.startswith("image/") or ct in ALLOWED_ART_MIMES
         is_generic_mobile_ct = ct in ("", "application/octet-stream", "binary/octet-stream", "application/x-unknown")
 
-        if not (is_allowed_ext or (is_allowed_ct and (not ext or ext in ALLOWED_IMAGE_EXTENSIONS))):
+        if not (is_allowed_ext or (not ext and ct.startswith("image/"))):
             raise HTTPException(
                 status_code=400,
                 detail=(
-                    f"Only image files (PNG, JPG, JPEG, WEBP, GIF, HEIC, HEIF, AVIF, TIFF, BMP) "
-                    f"are allowed for '{field_name}'."
+                    f"Only image files are allowed for '{field_name}' (unsupported format '{ext or 'unknown'}'). "
+                    f"Supported formats include JPG, JPEG, PNG, WEBP, AVIF, GIF, HEIC, HEIF, DNG, "
+                    f"RAW (CR2/CR3/NEF/NRW/ARW/SRF/SR2/RAF/ORF/RW2/PEF), SVG, AI, EPS, PDF, FIG, "
+                    f"PSD, PSB, XCF, KRA, AFPHOTO, AFDESIGN, TIFF, TIF, BMP, ICO, ICNS, TGA, TARGA, "
+                    f"EXR, HDR, JXL, and WBMP."
                 ),
+            )
+
+        # Allow zip MIME only for archive-backed design formats (.kra, .fig)
+        if ct in ("application/zip", "application/x-zip-compressed") and ext not in ARCHIVE_ART_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"ZIP archives are not allowed for '{field_name}'. Please upload a supported image or art file.",
             )
 
         if ct and not (is_allowed_ct or (is_allowed_ext and is_generic_mobile_ct)):
@@ -440,38 +550,65 @@ class AudioValidator:
                 detail=f"Invalid image content type '{file_obj.content_type}' for '{field_name}'.",
             )
 
+        effective_max_mb = min(float(max_size_mb or MAX_IMAGE_UPLOAD_MB), MAX_VIDEO_UPLOAD_MB)
         file_size = getattr(file_obj, "size", None)
-        max_bytes = int((max_size_mb or 25.0) * 1024 * 1024)
+        max_bytes = int(effective_max_mb * 1024 * 1024)
         if isinstance(file_size, int) and file_size > max_bytes:
             raise HTTPException(
                 status_code=413,
-                detail=f"Image file for '{field_name}' exceeds maximum allowed size of {int(max_size_mb or 25)} MB.",
+                detail=f"Image/art file for '{field_name}' exceeds maximum allowed size of {int(effective_max_mb)} MB.",
             )
 
-        header = await file_obj.read(512)
+        header = await file_obj.read(4096 if is_svg else 512)
         await file_obj.seek(0)
 
         if not header:
             raise HTTPException(
                 status_code=400,
-                detail=f"Uploaded image file for '{field_name}' is empty.",
+                detail=f"Uploaded image/art file for '{field_name}' is empty.",
             )
 
         head_stripped = header.lstrip().lower()
-        if head_stripped.startswith((b"<svg", b"<html", b"<!doctype", b"<script", b"<?xml")):
+        if head_stripped.startswith((b"<html", b"<!doctype html", b"<script")):
             raise HTTPException(
                 status_code=400,
-                detail=f"Uploaded file for '{field_name}' contains SVG/HTML/XML markup and is blocked for security reasons.",
+                detail=f"Uploaded file for '{field_name}' contains HTML/script markup and is blocked for security reasons.",
             )
 
+        if is_svg:
+            full_svg = await file_obj.read(5 * 1024 * 1024)
+            await file_obj.seek(0)
+            svg_text = full_svg.decode("utf-8", errors="ignore")
+            if _SVG_DANGEROUS_RE.search(svg_text):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Uploaded SVG for '{field_name}' contains unsafe active scripts or event handlers and was blocked.",
+                )
+        elif head_stripped.startswith((b"<svg", b"<?xml")) and ext not in {".svg", ".ai", ".eps", ".fig", ".kra", ".afphoto", ".afdesign", ".xmp"}:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Uploaded file for '{field_name}' contains unexpected XML/SVG markup for extension '{ext}'.",
+            )
+
+        # Always reject executables
         for sig, label in (
-            (b"%PDF", "PDF document"),
             (b"MZ", "Windows executable"),
             (b"\x7fELF", "Linux binary executable"),
-            (b"PK\x03\x04", "ZIP or Office archive"),
         ):
             if header.startswith(sig):
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Uploaded file for '{field_name}' is a {label}, not an image file.",
+                    detail=f"Uploaded file for '{field_name}' is a {label}, not an image or art file.",
                 )
+
+        if header.startswith(b"%PDF") and ext not in PDF_COMPAT_ART_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Uploaded file for '{field_name}' is a PDF document, not a '{ext}' image file.",
+            )
+
+        if header.startswith(b"PK\x03\x04") and ext not in ARCHIVE_ART_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Uploaded file for '{field_name}' is a ZIP or Office archive, not a valid art/image file.",
+            )

@@ -36,6 +36,8 @@ from app.services.audio_validator import (
     VIDEO_EXTENSIONS,
     WEB_UNSAFE_IMAGE_EXTENSIONS,
     MAX_VIDEO_UPLOAD_MB,
+    MAX_IMAGE_UPLOAD_MB,
+    ALLOWED_IMAGE_EXTENSIONS,
 )
 from app.services.cloudinary_srv import upload_image, upload_audio, upload_video
 from app.core.profile_lifecycle import check_profile_completion, assert_dob_modification_allowed
@@ -1224,21 +1226,24 @@ async def submit_files(
             )
         )
 
-        # Reject binary files in URL-only fields and SVG/unsafe scripts
+        # Reject binary files in URL-only fields and compressed SVGZ scripts
         if is_url_only_field:
             raise HTTPException(
                 status_code=400,
                 detail=f"Field '{field_name}' only accepts a valid YouTube URL link, not a binary file upload."
             )
-        if file_ext in WEB_UNSAFE_IMAGE_EXTENSIONS or ct in ("image/svg+xml", "image/svg"):
+        if file_ext in WEB_UNSAFE_IMAGE_EXTENSIONS:
             raise HTTPException(
                 status_code=400,
-                detail=f"SVG images are blocked for security reasons on '{field_name}'."
+                detail=f"Compressed SVGZ images are blocked for security reasons on '{field_name}'."
             )
-        if is_image_field:
-            max_img_mb = float(field_cfg.get("max_size_mb") or 25.0)
+        if is_image_field or (file_ext in ALLOWED_IMAGE_EXTENSIONS and not is_audio_field and not is_video_field):
+            max_img_mb = min(float(field_cfg.get("max_size_mb") or MAX_IMAGE_UPLOAD_MB), MAX_VIDEO_UPLOAD_MB)
             await AudioValidator.validate_image_file(file_obj, field_name, max_size_mb=max_img_mb)
             upload_max_mb = max_img_mb
+            is_image_field = True
+            is_direct_video_upload = False
+            is_audio_candidate = False
         # 3. Direct video upload verification (.mp4, .mov, .avi, .mkv, .wmv, .flv, .rmvb, etc.)
         elif is_direct_video_upload:
             if not (allow_video_upload or allow_video or allow_file):

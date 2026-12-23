@@ -99,18 +99,27 @@ def upload_image(
         upload_options["unique_filename"] = True
         upload_options["filename_override"] = clean_filename
 
-    # Normalize iPhone/camera formats (HEIC/HEIF/TIFF/BMP) into browser-friendly WEBP on upload
-    non_web_image_exts = {".heic", ".heif", ".tiff", ".tif", ".bmp"}
-    if resource_type == "auto" and ext in non_web_image_exts:
+    # Normalize phone/camera/RAW/design formats into browser-friendly WEBP/PNG when Cloudinary supports it.
+    # Exotic design/RAW formats (.xcf, .kra, .fig, .afphoto, .afdesign, .cr3, etc.) automatically fall back to raw storage.
+    webp_norm_exts = {
+        ".heic", ".heif", ".tiff", ".tif", ".bmp", ".wbmp", ".jxl",
+        ".tga", ".targa", ".exr", ".hdr",
+        ".dng", ".cr2", ".cr3", ".nef", ".nrw", ".arw", ".srf", ".sr2",
+        ".raf", ".orf", ".rw2", ".pef",
+    }
+    png_norm_exts = {".psd", ".psb", ".ai", ".eps", ".icns"}
+    target_norm_fmt = "webp" if ext in webp_norm_exts else ("png" if ext in png_norm_exts else None)
+
+    if resource_type == "auto" and target_norm_fmt:
         try:
-            norm_opts = {**upload_options, "resource_type": "image", "format": "webp"}
+            norm_opts = {**upload_options, "resource_type": "image", "format": target_norm_fmt}
             response = cloudinary.uploader.upload(file_data, **norm_opts)
             secure_url = response.get("secure_url")
             if secure_url and is_valid_cloudinary_url(secure_url):
-                logger.info(f"Normalized {ext} image to browser-playable WEBP on Cloudinary: {secure_url}")
+                logger.info(f"Normalized {ext} art/image to browser-playable {target_norm_fmt.upper()} on Cloudinary: {secure_url}")
                 return secure_url
         except Exception as img_norm_exc:
-            logger.warning(f"Image normalization to WEBP skipped ({img_norm_exc}); falling back to standard upload...")
+            logger.warning(f"Image normalization ({ext}->{target_norm_fmt}) skipped ({img_norm_exc}); falling back to standard/raw upload...")
             if hasattr(file_data, "seek"):
                 try:
                     file_data.seek(0)
@@ -402,9 +411,8 @@ def extract_cloudinary_asset(url: Optional[str]) -> Optional[Tuple[str, str]]:
 
         if not asset_parts:
             return None
-        public_id = "/".join(asset_parts)
-        if resource_type != "raw":
-            public_id = os.path.splitext(public_id)[0]
+        full_public_id = "/".join(asset_parts)
+        public_id = full_public_id if resource_type == "raw" else os.path.splitext(full_public_id)[0]
         return (resource_type, public_id) if public_id else None
     except Exception:
         return None
@@ -421,17 +429,30 @@ def delete_cloudinary_asset_by_url(url: Optional[str]) -> bool:
     if not extracted:
         return False
     resource_type, public_id = extracted
+    raw_public_id = public_id
+    try:
+        parsed_parts = [p for p in urlparse(str(url).strip()).path.split("/") if p]
+        if "upload" in parsed_parts:
+            tail = parsed_parts[parsed_parts.index("upload") + 1 :]
+            v_idx = next((i for i, seg in enumerate(tail) if re.fullmatch(r"v\d+", seg)), None)
+            if v_idx is not None and v_idx + 1 < len(tail):
+                raw_public_id = "/".join(tail[v_idx + 1 :])
+    except Exception:
+        raw_public_id = public_id
+
     try:
         res = cloudinary.uploader.destroy(public_id, resource_type=resource_type, invalidate=True)
         if isinstance(res, dict) and res.get("result") == "ok":
             return True
-        # Retry across alternate resource types in case fallback storage used raw/video/image
-        for alt_type in ("raw", "video", "image"):
+        # Retry across alternate resource types (preserving extension for raw assets)
+        for alt_type in ("raw", "image", "video"):
             if alt_type == resource_type:
                 continue
-            res_alt = cloudinary.uploader.destroy(public_id, resource_type=alt_type, invalidate=True)
-            if isinstance(res_alt, dict) and res_alt.get("result") == "ok":
-                return True
+            cand_ids = [raw_public_id, public_id] if alt_type == "raw" and raw_public_id != public_id else [public_id]
+            for cid in cand_ids:
+                res_alt = cloudinary.uploader.destroy(cid, resource_type=alt_type, invalidate=True)
+                if isinstance(res_alt, dict) and res_alt.get("result") == "ok":
+                    return True
         return False
     except Exception as exc:
         logger.warning(f"Failed deleting Cloudinary asset {public_id} ({resource_type}): {exc}")

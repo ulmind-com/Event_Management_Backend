@@ -159,14 +159,23 @@ async def test_art_competition_end_to_end_publish_gallery_and_vote_only_selectio
             )
 
             # ── 3. Confirmed participants upload Art Pictures & Submit ──
-            # Non-image file (.pdf) should be rejected on IMAGE competition
+            # Non-image executable file (.exe) should be rejected on IMAGE competition
             r_bad_file = await ac.post(
                 f"/api/v1/competitions/{comp_id}/submissions",
                 headers=a1_headers,
-                data={"field_names": "artwork_image", "title": "Invalid PDF"},
-                files=[("files", ("doc.pdf", b"%PDF-1.4 fake", "application/pdf"))],
+                data={"field_names": "artwork_image", "title": "Invalid Executable"},
+                files=[("files", ("malware.exe", b"MZ\x90\x00fake", "application/octet-stream"))],
             )
             assert r_bad_file.status_code == 400
+
+            # PDF disguised as .png should also be rejected
+            r_spoof_file = await ac.post(
+                f"/api/v1/competitions/{comp_id}/submissions",
+                headers=a1_headers,
+                data={"field_names": "artwork_image", "title": "Spoofed PNG"},
+                files=[("files", ("fake.png", b"%PDF-1.4 fake", "image/png"))],
+            )
+            assert r_spoof_file.status_code == 400
 
             with patch(
                 "app.api.routes.advanced_competitions.upload_image",
@@ -372,6 +381,47 @@ async def test_art_competition_end_to_end_publish_gallery_and_vote_only_selectio
             )
             assert r_fin_votes.status_code == 200
             assert r_fin_votes.json()["winners"][0]["participant_id"] == artist2_email
+
+            # ── 9. Admin upload-photo (WhatsApp/RAW/HEIC) & delete-all-photos (Cloudinary + DB cleanup, keeps users/votes) ──
+            reg1_doc = await competition_registration_collection.find_one({"registration_reference": ref1})
+            assert reg1_doc is not None
+            with patch(
+                "app.services.cloudinary_srv.upload_image",
+                return_value=f"https://res.cloudinary.com/testcloud/image/upload/admin_art_{uid}.webp",
+            ), patch(
+                "app.api.routes.admin_competitions.delete_cloudinary_asset_by_url",
+                return_value=True,
+            ):
+                r_admin_up = await ac.post(
+                    f"/api/admin/advanced-competitions/{comp_id}/participants/{str(reg1_doc['_id'])}/upload-photo",
+                    files={"file": ("whatsapp_art.heic", TINY_PNG, "application/octet-stream")},
+                    headers=admin_headers,
+                )
+                assert r_admin_up.status_code == 200, f"Admin upload-photo failed: {r_admin_up.text}"
+                assert r_admin_up.json()["artwork_url"].endswith(f"admin_art_{uid}.webp")
+
+            with patch(
+                "app.api.routes.admin_competitions.delete_cloudinary_asset_by_url",
+                return_value=True,
+            ) as mock_del:
+                r_del_photos = await ac.delete(
+                    f"/api/admin/advanced-competitions/{comp_id}/delete-all-photos",
+                    headers=admin_headers,
+                )
+                assert r_del_photos.status_code == 200, f"Delete all photos failed: {r_del_photos.text}"
+                del_json = r_del_photos.json()
+                assert del_json["success"] is True
+                assert del_json["cleared_submissions"] == 2
+                assert del_json["deleted_photo_files"] >= 2
+                assert mock_del.call_count >= 2
+
+            # Registrations & votes MUST remain intact after delete-all-photos
+            assert await competition_registration_collection.count_documents({"competition_id": comp_id}) == 2
+            assert await audience_vote_collection.count_documents({"competition_id": comp_id}) == 3
+            cleared_sub1 = await competition_submission_collection.find_one({"_id": ObjectId(sub1_id)})
+            assert cleared_sub1.get("artwork_url") is None
+            assert cleared_sub1.get("image_urls") == []
+            assert cleared_sub1.get("files") == {}
 
     finally:
         if comp_id:

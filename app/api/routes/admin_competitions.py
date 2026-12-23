@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Query, U
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 import asyncio
+import io
 import re
 import json
 from bson import ObjectId
@@ -66,6 +67,7 @@ def _invalidate_comp_public_caches(comp_id: str) -> None:
         "act_comps_",
         f"pub_live_stage_{comp_id}",
         f"pub_final_parts_{comp_id}",
+        f"pub_gallery_{comp_id}",
         "public_competitions_",
         "public_live_",
     ):
@@ -2997,27 +2999,37 @@ async def _delete_competition_submission_media_assets(
     # Also clear mirrored media URLs on registration records for those contestants
     cleared_registrations = 0
     if affected_emails or not target_submission_ids:
-        reg_filter: Dict[str, Any] = {"competition_id": {"$in": comp_match}}
-        if target_submission_ids and affected_emails:
-            reg_filter.update(ci_email_in_query(list(affected_emails), field="user_email"))
-        regs = await competition_registration_collection.find(reg_filter).to_list(length=5000)
-        for r in regs:
-            reg_urls = _collect_cloudinary_media_urls(r)
-            if reg_urls or any(r.get(k) for k in ("submission_url", "audio_url", "video_url", "artwork_url")):
-                cloudinary_urls.update(reg_urls)
-                await competition_registration_collection.update_one(
-                    {"_id": r["_id"]},
-                    {"$set": {
-                        "submission_url": None,
-                        "audio_url": None,
-                        "video_url": None,
-                        "artwork_url": None,
-                        "media_deleted": True,
-                        "media_deleted_at": now,
-                        "updated_at": now,
-                    }},
-                )
-                cleared_registrations += 1
+        for reg_coll, base_filter in (
+            (competition_registration_collection, {"competition_id": {"$in": comp_match}}),
+            (
+                registration_collection,
+                {"$or": [{"activity_id": {"$in": comp_match}}, {"competition_id": {"$in": comp_match}}]},
+            ),
+        ):
+            reg_filter: Dict[str, Any] = dict(base_filter)
+            if target_submission_ids and affected_emails:
+                reg_filter.update(ci_email_in_query(list(affected_emails), field="user_email"))
+            regs = await reg_coll.find(reg_filter).to_list(length=5000)
+            for r in regs:
+                reg_urls = _collect_cloudinary_media_urls(r)
+                if reg_urls or any(r.get(k) for k in ("submission_url", "audio_url", "video_url", "artwork_url", "image_url", "primary_image_url")):
+                    cloudinary_urls.update(reg_urls)
+                    await reg_coll.update_one(
+                        {"_id": r["_id"]},
+                        {"$set": {
+                            "submission_url": None,
+                            "audio_url": None,
+                            "video_url": None,
+                            "artwork_url": None,
+                            "image_url": None,
+                            "primary_image_url": None,
+                            "image_urls": [],
+                            "media_deleted": True,
+                            "media_deleted_at": now,
+                            "updated_at": now,
+                        }},
+                    )
+                    cleared_registrations += 1
 
     # Clean live_stage URLs if no longer valid
     if not target_submission_ids and isinstance(comp.get("live_stage"), dict):
@@ -3948,6 +3960,560 @@ async def admin_delete_all_competition_music(
         "stage_cleared": stage_changed,
         "audio_urls_found": len(valid_urls),
         "deleted_audio_files": deleted_audio_files,
+        "message": msg,
+    }
+
+
+_PHOTO_KEY_HINTS = ("image", "photo", "art", "drawing", "painting", "sketch", "picture", "artwork", "poster", "design", "illustration")
+_IMAGE_URL_EXTS = tuple(sorted(
+    {
+        ".jpg", ".jpeg", ".png", ".webp", ".avif", ".gif", ".heic", ".heif", ".dng",
+        ".cr2", ".cr3", ".nef", ".nrw", ".arw", ".srf", ".sr2", ".raf", ".orf", ".rw2",
+        ".pef", ".svg", ".ai", ".eps", ".pdf", ".fig", ".psd", ".psb", ".xcf", ".kra",
+        ".afphoto", ".afdesign", ".tiff", ".tif", ".bmp", ".ico", ".icns", ".tga",
+        ".targa", ".exr", ".hdr", ".jxl", ".wbmp",
+    }
+))
+
+
+def _is_photo_submission_entry(field_key: str, value: Any, known_photo_urls: Optional[set[str]] = None) -> bool:
+    val_str = str(value or "").strip()
+    if known_photo_urls and val_str in known_photo_urls:
+        return True
+    val_low = val_str.lower().split("?")[0]
+    if any(val_low.endswith(ext) for ext in _IMAGE_URL_EXTS):
+        return True
+    if "res.cloudinary.com/" in val_low and "/image/upload/" in val_low:
+        return True
+    key_low = str(field_key or "").strip().lower()
+    if any(hint in key_low for hint in _PHOTO_KEY_HINTS) and val_str.startswith(("http://", "https://")):
+        return True
+    return False
+
+
+@router.post("/{comp_id}/participants/{reg_id}/upload-photo")
+@router.patch("/{comp_id}/participants/{reg_id}/upload-photo")
+async def admin_upload_participant_photo(
+    comp_id: str,
+    reg_id: str,
+    file: UploadFile = File(...),
+    field_name: Optional[str] = Form(None),
+    admin: dict = Depends(get_current_admin),
+):
+    """
+    Super Admin endpoint: Uploads or replaces an individual participant's artwork/photo file
+    (e.g. received via WhatsApp, iPhone, Android, Samsung, camera RAW, or design tool).
+    Supports all 42 image/art formats and stores them in Cloudinary (converting phone/RAW formats
+    to browser-ready WEBP/PNG with automatic raw fallback).
+    """
+    from app.services.audio_validator import MAX_IMAGE_UPLOAD_MB
+    from app.services.cloudinary_srv import upload_image
+
+    comp, c_str, comp_matches = await _resolve_competition_or_404(comp_id)
+
+    r_oid = safe_object_id(reg_id)
+    reg_id_variants: List[Any] = dedupe_id_variants([str(reg_id).strip(), r_oid])
+
+    reg = await competition_registration_collection.find_one({
+        "_id": {"$in": reg_id_variants},
+        "competition_id": {"$in": comp_matches},
+    })
+    is_legacy_reg = False
+    if not reg:
+        reg = await registration_collection.find_one({
+            "_id": {"$in": reg_id_variants},
+            "$or": [{"activity_id": {"$in": comp_matches}}, {"competition_id": {"$in": comp_matches}}],
+        })
+        is_legacy_reg = bool(reg)
+    if not reg:
+        reg = await competition_registration_collection.find_one({
+            "submission_id": {"$in": reg_id_variants},
+            "competition_id": {"$in": comp_matches},
+        })
+    if not reg:
+        sub_fallback = await competition_submission_collection.find_one({
+            "_id": {"$in": reg_id_variants},
+            "competition_id": {"$in": comp_matches},
+        })
+        if sub_fallback and sub_fallback.get("user_email"):
+            sub_email = str(sub_fallback["user_email"]).strip()
+            reg = await competition_registration_collection.find_one({
+                "competition_id": {"$in": comp_matches},
+                "user_email": {"$regex": f"^{re.escape(sub_email)}$", "$options": "i"},
+            })
+            if not reg:
+                reg = {
+                    "_id": sub_fallback["_id"],
+                    "user_email": sub_email,
+                    "user_name": sub_fallback.get("user_name"),
+                    "category": sub_fallback.get("category"),
+                    "date_of_birth": sub_fallback.get("date_of_birth"),
+                    "age": sub_fallback.get("age"),
+                    "_is_submission_fallback": True,
+                }
+    if not reg:
+        raise HTTPException(status_code=404, detail="Participant registration not found")
+
+    user_email = (reg.get("user_email") or reg.get("email") or "").strip()
+    if not user_email:
+        raise HTTPException(status_code=400, detail="Participant email is missing on registration")
+
+    target_field = (field_name or "").strip()
+    if not target_field:
+        enriched_comp = enrich_competition_submission_config(dict(comp))
+        for f in enriched_comp.get("dynamic_submission_fields") or []:
+            if isinstance(f, dict) and str(f.get("type") or "").upper() == "IMAGE" and f.get("name"):
+                target_field = str(f["name"]).strip()
+                break
+    if not target_field:
+        target_field = "Upload Your Drawing Image"
+
+    await AudioValidator.validate_image_file(file, target_field, max_size_mb=MAX_IMAGE_UPLOAD_MB)
+    await file.seek(0)
+    file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded photo/art file is empty.")
+
+    cloud_url = await asyncio.to_thread(
+        upload_image,
+        io.BytesIO(file_bytes),
+        folder="eventora/submissions",
+        filename=file.filename,
+    )
+    if not cloud_url:
+        raise HTTPException(status_code=500, detail="Failed to upload photo/art file to cloud storage.")
+
+    existing_candidates = await competition_submission_collection.find({
+        "competition_id": {"$in": comp_matches},
+        "user_email": {"$regex": f"^{re.escape(user_email)}$", "$options": "i"},
+    }).to_list(length=20)
+    existing_sub = None
+    for candidate in existing_candidates:
+        existing_sub = CompetitionStageService._merge_best_submission(existing_sub, candidate)
+
+    now_utc = datetime.now(timezone.utc)
+    sub_category = reg.get("category") or comp.get("category") or "General"
+    sub_dob = reg.get("date_of_birth") or reg.get("dob")
+    sub_age = reg.get("age")
+    admin_actor = admin.get("email") or admin.get("name") or "admin"
+
+    is_replace = False
+    replaced_urls: set[str] = set()
+    if existing_sub:
+        prev_files = existing_sub.get("files") if isinstance(existing_sub.get("files"), dict) else {}
+        prev_known = {
+            str(existing_sub.get(k)).strip()
+            for k in ("image_url", "primary_image_url", "artwork_url")
+            if isinstance(existing_sub.get(k), str) and str(existing_sub.get(k)).strip().startswith("http")
+        }
+        is_replace = bool(prev_known) or any(
+            _is_photo_submission_entry(k, v, prev_known) for k, v in prev_files.items()
+        )
+        merged_files = {}
+        for k, v in prev_files.items():
+            if _is_photo_submission_entry(k, v, prev_known):
+                if isinstance(v, str) and v.strip().startswith("http") and "res.cloudinary.com/" in v:
+                    replaced_urls.add(v.strip())
+            else:
+                merged_files[k] = v
+        merged_files[target_field] = cloud_url
+    else:
+        merged_files = {target_field: cloud_url}
+
+    media_meta = CompetitionStageService._extract_submission_media({"files": merged_files})
+    primary_sub_url = media_meta.get("submission_url") or cloud_url
+    media_urls = [str(u) for u in merged_files.values() if isinstance(u, str) and u.strip().startswith("http")]
+    image_urls = media_meta.get("pure_image_urls") or [cloud_url]
+    default_pub_for_voting = bool(comp.get("submissions_published", False))
+
+    if existing_sub:
+        keep_status = existing_sub.get("status") if existing_sub.get("status") in ("APPROVED", "Scored") else SubmissionStatus.SUBMITTED.value
+        await competition_submission_collection.update_one(
+            {"_id": existing_sub["_id"]},
+            {
+                "$set": {
+                    "competition_id": c_str,
+                    "user_email": user_email,
+                    "files": merged_files,
+                    "image_urls": image_urls if image_urls else media_urls,
+                    "primary_image_url": cloud_url,
+                    "artwork_url": cloud_url,
+                    "image_url": cloud_url,
+                    "submission_url": primary_sub_url,
+                    "media_url": primary_sub_url,
+                    "media_deleted": False,
+                    "category": existing_sub.get("category") or sub_category,
+                    "status": keep_status,
+                    "uploaded_by_admin": admin_actor,
+                    "updated_at": now_utc,
+                }
+            },
+        )
+        sub_id = str(existing_sub["_id"])
+    else:
+        doc = {
+            "competition_id": c_str,
+            "user_email": user_email,
+            "user_name": reg.get("user_name") or reg.get("participant_name") or reg.get("name"),
+            "registration_id": str(reg.get("_id") or ""),
+            "registration_reference": reg.get("registration_reference"),
+            "category": sub_category,
+            "date_of_birth": sub_dob,
+            "age": sub_age,
+            "files": merged_files,
+            "image_urls": image_urls,
+            "primary_image_url": cloud_url,
+            "artwork_url": cloud_url,
+            "image_url": cloud_url,
+            "submission_url": primary_sub_url,
+            "media_url": primary_sub_url,
+            "media_deleted": False,
+            "is_published_for_voting": default_pub_for_voting,
+            "status": SubmissionStatus.SUBMITTED.value,
+            "uploaded_by_admin": admin_actor,
+            "submitted_at": now_utc,
+            "updated_at": now_utc,
+        }
+        res = await competition_submission_collection.insert_one(doc)
+        sub_id = str(res.inserted_id)
+
+    # Best-effort cleanup of replaced Cloudinary artwork asset
+    if replaced_urls:
+        await asyncio.gather(
+            *(asyncio.to_thread(delete_cloudinary_asset_by_url, u) for u in replaced_urls if u != cloud_url),
+            return_exceptions=True,
+        )
+
+    if not reg.get("_is_submission_fallback"):
+        target_reg_col = registration_collection if is_legacy_reg else competition_registration_collection
+        await target_reg_col.update_one(
+            {"_id": reg["_id"]},
+            {
+                "$set": {
+                    "submission_id": sub_id,
+                    "has_submitted": True,
+                    "submission_url": primary_sub_url,
+                    "artwork_url": cloud_url,
+                    "image_url": cloud_url,
+                    "primary_image_url": cloud_url,
+                    "image_urls": image_urls,
+                    "media_deleted": False,
+                    "updated_at": now_utc,
+                }
+            },
+        )
+
+    try:
+        live_curr = (comp.get("live_stage") or {}).get("current_performer") or {}
+        if (live_curr.get("user_email") or "").strip().lower() == user_email.lower():
+            await competition_collection.update_one(
+                {"_id": comp["_id"]},
+                {
+                    "$set": {
+                        "live_stage.current_performer.submission_id": sub_id,
+                        "live_stage.current_performer.files": merged_files,
+                        "live_stage.current_performer.media_files": media_meta.get("media_files", []),
+                        "live_stage.current_performer.submission_url": primary_sub_url,
+                        "live_stage.current_performer.artwork_url": cloud_url,
+                        "live_stage.current_performer.image_url": cloud_url,
+                    }
+                },
+            )
+    except Exception:
+        pass
+
+    _invalidate_comp_public_caches(c_str)
+    await log_admin_action(
+        admin_actor,
+        "upload_participant_photo",
+        "competition_submission",
+        sub_id,
+        metadata={
+            "competition_id": c_str,
+            "registration_id": str(reg["_id"]),
+            "participant_email": user_email,
+            "is_replace": is_replace,
+            "filename": file.filename,
+        },
+    )
+    try:
+        await ws_manager.broadcast_to_competition(
+            c_str,
+            {
+                "event": "submission_updated",
+                "type": "SUBMISSION_UPDATED",
+                "competition_id": c_str,
+                "registration_id": str(reg["_id"]),
+                "submission_id": sub_id,
+                "user_email": user_email,
+                "image_url": cloud_url,
+                "artwork_url": cloud_url,
+                "primary_image_url": cloud_url,
+                "submission_url": primary_sub_url,
+                "timestamp": now_utc.isoformat(),
+            },
+        )
+    except Exception:
+        pass
+
+    return {
+        "success": True,
+        "is_replace": is_replace,
+        "message": (
+            "Participant artwork/photo replaced successfully."
+            if is_replace
+            else "Participant artwork/photo uploaded successfully."
+        ),
+        "registration_id": str(reg["_id"]),
+        "submission_id": sub_id,
+        "field_name": target_field,
+        "files": merged_files,
+        "image_url": cloud_url,
+        "artwork_url": cloud_url,
+        "primary_image_url": cloud_url,
+        "image_urls": image_urls,
+        "submission_url": primary_sub_url,
+    }
+
+
+def _strip_photos_from_doc(
+    doc: Dict[str, Any],
+    known_photo_urls: set[str],
+) -> tuple[Dict[str, Any], Dict[str, str], set[str]]:
+    """Extract and clear only photo/image/art fields from a submission or registration document."""
+    found: set[str] = set()
+    set_ops: Dict[str, Any] = {}
+    unset_ops: Dict[str, str] = {}
+
+    local_photo_urls = set(known_photo_urls)
+    for field in ("image_url", "primary_image_url", "artwork_url"):
+        val = doc.get(field)
+        if val is not None:
+            if isinstance(val, str) and val.strip().startswith("http"):
+                found.add(val.strip())
+                local_photo_urls.add(val.strip())
+            unset_ops[field] = ""
+
+    raw_img_urls = doc.get("image_urls")
+    if isinstance(raw_img_urls, list) and len(raw_img_urls) > 0:
+        for item in raw_img_urls:
+            if isinstance(item, str) and item.strip().startswith("http"):
+                found.add(item.strip())
+                local_photo_urls.add(item.strip())
+        set_ops["image_urls"] = []
+
+    kept_files: Dict[str, Any] = {}
+    files = doc.get("files")
+    if isinstance(files, dict):
+        files_changed = False
+        for k, v in files.items():
+            if _is_photo_submission_entry(str(k), v, local_photo_urls):
+                files_changed = True
+                if isinstance(v, str) and v.strip().startswith("http"):
+                    found.add(v.strip())
+                    local_photo_urls.add(v.strip())
+            else:
+                kept_files[k] = v
+        if files_changed:
+            set_ops["files"] = kept_files
+
+    fallback_url = next(
+        (v.strip() for v in kept_files.values() if isinstance(v, str) and v.strip().startswith("http")),
+        None,
+    )
+    for field in ("submission_url", "media_url", "file_url"):
+        val = doc.get(field)
+        if not val:
+            continue
+        val_str = val.strip() if isinstance(val, str) else ""
+        if (val_str and val_str in local_photo_urls) or _is_photo_submission_entry(field, val, local_photo_urls):
+            if val_str.startswith("http"):
+                found.add(val_str)
+            if fallback_url and field in ("submission_url", "media_url"):
+                set_ops[field] = fallback_url
+            else:
+                unset_ops[field] = ""
+
+    return set_ops, unset_ops, found
+
+
+def _strip_photos_from_stage_entry(
+    entry: Dict[str, Any],
+    known_photo_urls: set[str],
+    collected_urls: set[str],
+) -> bool:
+    """Clear cached photo/image/art fields from a live_stage performer or lineup item."""
+    changed = False
+    for field in ("image_url", "primary_image_url", "artwork_url"):
+        val = entry.get(field)
+        if val is not None:
+            if isinstance(val, str) and val.strip().startswith("http"):
+                collected_urls.add(val.strip())
+            entry.pop(field, None)
+            changed = True
+    if isinstance(entry.get("image_urls"), list) and entry["image_urls"]:
+        for u in entry["image_urls"]:
+            if isinstance(u, str) and u.strip().startswith("http"):
+                collected_urls.add(u.strip())
+        entry["image_urls"] = []
+        changed = True
+    for field in ("submission_url", "media_url"):
+        val = entry.get(field)
+        if isinstance(val, str) and val.strip().startswith("http"):
+            v = val.strip()
+            if v in known_photo_urls or _is_photo_submission_entry(field, v, known_photo_urls):
+                collected_urls.add(v)
+                entry.pop(field, None)
+                changed = True
+    if entry.get("media_type") == "image":
+        entry.pop("media_type", None)
+        changed = True
+    return changed
+
+
+@router.delete("/{comp_id}/delete-all-photos")
+@router.post("/{comp_id}/delete-all-photos")
+async def admin_delete_all_competition_photos(
+    comp_id: str,
+    admin: dict = Depends(get_current_admin),
+):
+    """
+    Delete all uploaded photo/image/artwork files for every participant in a competition
+    (database photo references and Cloudinary image/raw assets) while keeping all users,
+    registrations, attendance, payments, scores, votes, and non-image submissions intact.
+    """
+    comp, comp_id_str, comp_match = await _resolve_competition_or_404(comp_id)
+    now = datetime.now(timezone.utc)
+    photo_urls: set[str] = set()
+    cleared_submissions = 0
+    cleared_registrations = 0
+
+    sub_proj = {
+        "_id": 1,
+        "image_url": 1,
+        "primary_image_url": 1,
+        "artwork_url": 1,
+        "image_urls": 1,
+        "files": 1,
+        "submission_url": 1,
+        "media_url": 1,
+        "file_url": 1,
+        "audio_url": 1,
+        "video_url": 1,
+    }
+    subs = await competition_submission_collection.find(
+        {"competition_id": {"$in": comp_match}},
+        sub_proj,
+    ).to_list(length=5000)
+
+    for sub in subs:
+        set_ops, unset_ops, found = _strip_photos_from_doc(sub, photo_urls)
+        photo_urls.update(found)
+        if set_ops or unset_ops:
+            remaining_files = set_ops.get("files", sub.get("files") if isinstance(sub.get("files"), dict) else {})
+            has_other_media = bool(sub.get("audio_url") or sub.get("video_url") or remaining_files)
+            if not has_other_media:
+                set_ops["media_type"] = "none"
+                set_ops["media_deleted"] = True
+                set_ops["media_deleted_at"] = now
+                set_ops["media_deleted_by"] = admin.get("email") or "admin"
+                set_ops["is_published_for_voting"] = False
+            set_ops["updated_at"] = now
+            update_doc: Dict[str, Any] = {"$set": set_ops}
+            if unset_ops:
+                update_doc["$unset"] = unset_ops
+            await competition_submission_collection.update_one({"_id": sub["_id"]}, update_doc)
+            cleared_submissions += 1
+
+    for reg_coll, reg_filter in (
+        (competition_registration_collection, {"competition_id": {"$in": comp_match}}),
+        (
+            registration_collection,
+            {"$or": [{"activity_id": {"$in": comp_match}}, {"competition_id": {"$in": comp_match}}]},
+        ),
+    ):
+        regs = await reg_coll.find(reg_filter, sub_proj).to_list(length=5000)
+        for reg in regs:
+            set_ops, unset_ops, found = _strip_photos_from_doc(reg, photo_urls)
+            photo_urls.update(found)
+            if set_ops or unset_ops:
+                if not reg.get("audio_url") and not reg.get("video_url"):
+                    set_ops["media_deleted"] = True
+                    set_ops["media_deleted_at"] = now
+                set_ops["updated_at"] = now
+                update_doc = {"$set": set_ops}
+                if unset_ops:
+                    update_doc["$unset"] = unset_ops
+                await reg_coll.update_one({"_id": reg["_id"]}, update_doc)
+                cleared_registrations += 1
+
+    stage_changed = False
+    live_stage = comp.get("live_stage")
+    if isinstance(live_stage, dict):
+        curr_perf = live_stage.get("current_performer")
+        if isinstance(curr_perf, dict) and _strip_photos_from_stage_entry(curr_perf, photo_urls, photo_urls):
+            stage_changed = True
+        lineup = live_stage.get("lineup")
+        if isinstance(lineup, list):
+            for item in lineup:
+                if isinstance(item, dict) and _strip_photos_from_stage_entry(item, photo_urls, photo_urls):
+                    stage_changed = True
+        if stage_changed:
+            await competition_collection.update_one(
+                {"_id": comp["_id"]},
+                {"$set": {"live_stage": live_stage, "updated_at": now}},
+            )
+
+    valid_urls = sorted(
+        u for u in photo_urls if isinstance(u, str) and u.strip().startswith("http") and "res.cloudinary.com/" in u
+    )
+    deleted_photo_files = 0
+    if valid_urls:
+        results = await asyncio.gather(
+            *(asyncio.to_thread(delete_cloudinary_asset_by_url, url) for url in valid_urls),
+            return_exceptions=True,
+        )
+        deleted_photo_files = sum(1 for r in results if not isinstance(r, Exception) and bool(r))
+
+    _invalidate_comp_public_caches(comp_id_str)
+    await log_admin_action(
+        admin.get("email") or "admin",
+        "delete_all_competition_photos",
+        "competition",
+        comp_id_str,
+        metadata={
+            "cleared_submissions": cleared_submissions,
+            "cleared_registrations": cleared_registrations,
+            "stage_cleared": stage_changed,
+            "photo_urls_found": len(valid_urls),
+            "deleted_photo_files": deleted_photo_files,
+        },
+    )
+    await ws_manager.broadcast_to_competition(
+        comp_id_str,
+        {
+            "event": "stage_updated",
+            "competition_id": comp_id_str,
+            "action": "all_photos_deleted",
+        },
+    )
+
+    if cleared_submissions == 0 and cleared_registrations == 0 and not stage_changed and len(valid_urls) == 0:
+        msg = "No uploaded photo/artwork files were found for this competition."
+    else:
+        msg = (
+            f"Deleted photos/artworks from {cleared_submissions} submission(s) and "
+            f"{deleted_photo_files} Cloudinary file(s). All participant registrations, votes, and scores remain intact."
+        )
+
+    return {
+        "success": True,
+        "competition_id": comp_id_str,
+        "cleared_submissions": cleared_submissions,
+        "cleared_registrations": cleared_registrations,
+        "stage_cleared": stage_changed,
+        "photo_urls_found": len(valid_urls),
+        "deleted_photo_files": deleted_photo_files,
         "message": msg,
     }
 

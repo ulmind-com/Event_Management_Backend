@@ -537,6 +537,7 @@ class CompetitionRoundService:
 
         round_votes = await audience_vote_collection.find(vote_filter).to_list(length=5000)
         votes_by_email: Dict[str, int] = {}
+        vote_count_by_email: Dict[str, int] = {}
         for v in round_votes:
             raw_pid = str(v.get("participant_id") or "").strip()
             raw_sid = str(v.get("submission_id") or "").strip()
@@ -544,6 +545,7 @@ class CompetitionRoundService:
             p_val = int(v.get("voting_power") or 1)
             if em:
                 votes_by_email[em] = votes_by_email.get(em, 0) + p_val
+                vote_count_by_email[em] = vote_count_by_email.get(em, 0) + 1
 
         # 4. Build participant items for ranking calculation
         max_possible_judge = sum(crit.get("max_score", 0.0) for crit in comp.get("judging_criteria", []))
@@ -580,8 +582,12 @@ class CompetitionRoundService:
                 p_judge_details = judge_breakdown_by_sub_id.get(s_id_str, [])
             avg_judge_score = round(sum(p_scores) / len(p_scores), 2) if p_scores else 0.0
             p_votes = votes_by_email.get(em, 0)
+            p_vote_count = vote_count_by_email.get(em, 0)
             p_comments = [j.get("comments") for j in p_judge_details if j.get("comments")]
             p_cat = r.get("category") or (sub.get("category") if sub else None) or comp.get("category") or "General"
+            q_rounds = sorted({int(x) for x in (r.get("qualified_rounds") or [1]) if str(x).isdigit()})
+            highest_r = int(r.get("highest_round") or 1)
+            r_status_raw = str(r.get("round_status") or "QUALIFIED").upper()
 
             is_p = bool(r.get("is_present", False) or r.get("attendance_status") == "PRESENT")
 
@@ -603,6 +609,8 @@ class CompetitionRoundService:
                 "judge_score": avg_judge_score,
                 "judge_score_count": len(p_scores),
                 "audience_votes": p_votes,
+                "vote_count": p_vote_count,
+                "raw_vote_count": p_vote_count,
                 "is_verified": is_v,
                 "verified_badge": is_v,
                 "verified_tick": is_v,
@@ -610,7 +618,9 @@ class CompetitionRoundService:
                 "attendance_status": r.get("attendance_status", "PRESENT" if is_p else "ABSENT"),
                 "registration_id": str(r["_id"]),
                 "registration_reference": r.get("registration_reference") or f"CRG-{str(r['_id'])[:8]}",
-                "round_status": r.get("round_status", "QUALIFIED"),
+                "round_status": r_status_raw,
+                "qualified_rounds": q_rounds,
+                "highest_round": highest_r,
             }
             if not public_view:
                 entry["user_email"] = em
@@ -618,6 +628,18 @@ class CompetitionRoundService:
                 entry["judge_details"] = p_judge_details
                 entry["comments"] = p_comments
             participants_data.append(entry)
+
+        # Preserve per-participant qualification & raw vote metadata across RankingService projection
+        meta_by_email: Dict[str, Dict[str, Any]] = {
+            (p.get("email") or p.get("participant_id") or "").strip().lower(): {
+                "qualified_rounds": p.get("qualified_rounds") or [1],
+                "highest_round": int(p.get("highest_round") or 1),
+                "round_status": str(p.get("round_status") or "QUALIFIED").upper(),
+                "vote_count": int(p.get("vote_count") or 0),
+                "raw_vote_count": int(p.get("raw_vote_count") or 0),
+            }
+            for p in participants_data
+        }
 
         # Calculate round leaderboard
         leaderboard = RankingService.calculate_leaderboard(
@@ -627,10 +649,40 @@ class CompetitionRoundService:
             comp_settings=comp
         )
 
-        # Mark advancing status (e.g. top 10)
+        # Re-attach raw vote counts & qualification metadata and compute authoritative advancing status
+        next_r_num = target_r_num + 1
+        round_already_completed = str(round_cfg.get("status") or "").upper() == "COMPLETED"
+        for item in leaderboard:
+            em_key = (item.get("email") or item.get("participant_id") or "").strip().lower()
+            meta = meta_by_email.get(em_key) or {}
+            item["vote_count"] = meta.get("vote_count", 0)
+            item["raw_vote_count"] = meta.get("raw_vote_count", 0)
+            item["qualified_rounds"] = meta.get("qualified_rounds", [1])
+            item["highest_round"] = meta.get("highest_round", 1)
+            if meta.get("round_status"):
+                item["round_status"] = meta["round_status"]
+
+        has_actual_next_round_qualifiers = any(
+            (next_r_num in (it.get("qualified_rounds") or [])) or (int(it.get("highest_round") or 1) >= next_r_num)
+            for it in leaderboard
+        )
+        use_actual_qualification = round_already_completed or has_actual_next_round_qualifiers
+
         for idx, item in enumerate(leaderboard):
-            if advancing_count and advancing_count > 0:
-                item["is_advancing"] = bool(idx < advancing_count)
+            r_status_upper = str(item.get("round_status") or "").upper()
+            if use_actual_qualification:
+                advanced_to_next = (
+                    r_status_upper != "ELIMINATED"
+                    and (
+                        next_r_num in (item.get("qualified_rounds") or [])
+                        or int(item.get("highest_round") or 1) >= next_r_num
+                    )
+                )
+                item["is_advancing"] = bool(advanced_to_next)
+                if not advanced_to_next and not round_cfg.get("is_final_round"):
+                    item["round_status"] = "ELIMINATED"
+            elif advancing_count and advancing_count > 0:
+                item["is_advancing"] = bool(r_status_upper != "ELIMINATED" and idx < advancing_count)
             else:
                 item["is_advancing"] = False
 

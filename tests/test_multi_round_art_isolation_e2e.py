@@ -216,6 +216,19 @@ async def test_multi_round_art_submissions_gallery_and_voting_isolation_e2e():
             assert lb2_rows[artists[1]]["submission_id"] is None
             assert lb2_rows[artists[1]]["artwork_url"] == ""
 
+            # 7b. Round 1 leaderboard accurately marks ONLY Artist 1 & 2 as advancing (not eliminated 3 & 4)
+            lb1 = await ac.get(f"/api/admin/advanced-competitions/{comp_id}/rounds/1/leaderboard", headers=admin_h)
+            assert lb1.status_code == 200, lb1.text
+            lb1_rows = {row["email"]: row for row in lb1.json()["leaderboard"]}
+            assert lb1_rows[artists[0]]["is_advancing"] is True
+            assert lb1_rows[artists[1]]["is_advancing"] is True
+            assert lb1_rows[artists[2]]["is_advancing"] is False
+            assert lb1_rows[artists[3]]["is_advancing"] is False
+            assert lb1_rows[artists[2]]["round_status"] == "ELIMINATED"
+            assert lb1_rows[artists[3]]["round_status"] == "ELIMINATED"
+            assert lb1_rows[artists[0]]["vote_count"] == 2
+            assert lb1_rows[artists[1]]["vote_count"] == 1
+
             # 8. Voting on Round 1 submission OR eliminated artist in Round 2 is blocked (400)
             v_r1_in_r2 = await ac.post(
                 f"/api/v1/competitions/{comp_id}/vote",

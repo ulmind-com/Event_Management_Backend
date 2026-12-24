@@ -2421,6 +2421,7 @@ async def list_competition_submissions_admin(
     category: Optional[str] = Query(None),
     status: Optional[str] = Query(None, description="Filter by status: SUBMITTED, APPROVED, REJECTED"),
     published_only: Optional[bool] = Query(None, description="Filter by public voting visibility"),
+    round_number: Optional[int] = Query(None, ge=1, description="Filter submissions and votes strictly to a round number"),
     search: Optional[str] = Query(None),
     skip: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=500),
@@ -2429,6 +2430,7 @@ async def list_competition_submissions_admin(
     """
     Admin inspects how many candidates participated and views all uploaded artwork/entry pictures
     along with participant metadata, live vote counts, and publish status.
+    Supports strict round filtering so Round 2+ shows only qualified contestants' submissions for that round.
     """
     c_oid = safe_object_id(comp_id)
     comp = await competition_collection.find_one({"_id": c_oid}) if c_oid else None
@@ -2437,19 +2439,35 @@ async def list_competition_submissions_admin(
     if not comp:
         raise HTTPException(status_code=404, detail="Competition not found")
 
+    from app.services.competition_round_service import CompetitionRoundService
+    rounds = CompetitionRoundService.normalize_competition_rounds(comp)
+    curr_round = int(comp.get("current_round") or 1)
+    selected_round = int(round_number) if round_number is not None else None
+
     comp_match = _build_comp_match(comp_id, comp)
-    sub_query: Dict[str, Any] = {"competition_id": {"$in": comp_match}}
+    sub_and: List[Dict[str, Any]] = [{"competition_id": {"$in": comp_match}}]
 
     if category and category.strip() and category.strip().upper() != "ALL":
-        sub_query["category"] = {"$regex": f"^{re.escape(category.strip())}$", "$options": "i"}
+        sub_and.append({"category": {"$regex": f"^{re.escape(category.strip())}$", "$options": "i"}})
     if status and status.strip() and status.strip().upper() != "ALL":
-        sub_query["status"] = status.strip().upper()
+        sub_and.append({"status": status.strip().upper()})
     if published_only is True:
-        sub_query["is_published_for_voting"] = True
+        sub_and.append({"is_published_for_voting": True})
     elif published_only is False:
-        sub_query["is_published_for_voting"] = {"$ne": True}
+        sub_and.append({"is_published_for_voting": {"$ne": True}})
 
-    all_subs = await competition_submission_collection.find(sub_query).sort("submitted_at", -1).to_list(length=5000)
+    qualified_emails: set[str] = set()
+    if selected_round is not None:
+        sub_and.append(CompetitionRoundService.build_round_filter(selected_round))
+        if selected_round > 1:
+            qualified_emails = await CompetitionRoundService.get_qualified_emails_for_round(comp_match, selected_round)
+            if qualified_emails:
+                sub_and.append(ci_email_in_query(list(qualified_emails), field="user_email"))
+
+    if selected_round is not None and selected_round > 1 and not qualified_emails:
+        all_subs: List[dict] = []
+    else:
+        all_subs = await competition_submission_collection.find({"$and": sub_and}).sort("submitted_at", -1).to_list(length=5000)
 
     # Registration & user stats
     all_regs = await competition_registration_collection.find({"competition_id": {"$in": comp_match}}).to_list(length=5000)
@@ -2465,8 +2483,16 @@ async def list_competition_submissions_admin(
         usrs = await user_collection.find(ci_email_in_query(emails)).to_list(length=len(emails) * 2)
         users_map = {(u.get("email") or "").strip().lower(): u for u in usrs}
 
-    # Aggregate votes once for the whole competition
-    all_votes = await audience_vote_collection.find({"competition_id": {"$in": comp_match}}).to_list(length=20000)
+    # Aggregate votes (scoped to selected_round if provided)
+    vote_q: Dict[str, Any] = {"competition_id": {"$in": comp_match}}
+    if selected_round is not None:
+        vote_q = {
+            "$and": [
+                {"competition_id": {"$in": comp_match}},
+                CompetitionRoundService.build_round_filter(selected_round),
+            ]
+        }
+    all_votes = await audience_vote_collection.find(vote_q).to_list(length=20000)
     sub_id_to_email = {str(s["_id"]): (s.get("user_email") or "").strip().lower() for s in all_subs}
     vote_power_by_email: Dict[str, int] = {}
     vote_count_by_email: Dict[str, int] = {}
@@ -2518,6 +2544,7 @@ async def list_competition_submissions_admin(
             "_id": s_id,
             "submission_id": s_id,
             "competition_id": str(comp["_id"]),
+            "round_number": int(s.get("round_number") or 1),
             "registration_id": str(reg["_id"]) if reg.get("_id") else str(s.get("registration_id") or ""),
             "registration_reference": reg_ref,
             "user_email": em,
@@ -2567,6 +2594,10 @@ async def list_competition_submissions_admin(
     return {
         "competition_id": str(comp["_id"]),
         "competition_title": comp.get("title", "Competition"),
+        "current_round": curr_round,
+        "selected_round": selected_round,
+        "total_rounds": len(rounds),
+        "rounds": rounds,
         "is_published": bool(comp.get("is_published", False)),
         "submissions_published": bool(comp.get("submissions_published", False)),
         "can_publish_submissions": pub_elig["can_publish"],
@@ -2627,18 +2658,28 @@ async def publish_competition_submissions(
     body = req or SubmissionPublishReq()
     admin_email = admin.get("email") or "admin"
 
-    sub_filter: Dict[str, Any] = {
-        "competition_id": {"$in": comp_match},
-        "status": {"$in": ["SUBMITTED", "APPROVED", "COMPLETED"]},
-    }
+    sub_and: List[Dict[str, Any]] = [
+        {"competition_id": {"$in": comp_match}},
+        {"status": {"$in": ["SUBMITTED", "APPROVED", "COMPLETED"]}},
+    ]
+    from app.services.competition_round_service import CompetitionRoundService
+    target_round = int(body.round_number) if body.round_number is not None else (
+        int(comp.get("current_round") or 1) if (comp.get("rounds") and len(comp.get("rounds") or []) > 1 and not body.submission_ids) else None
+    )
+    if target_round is not None:
+        sub_and.append(CompetitionRoundService.build_round_filter(target_round))
+        if target_round > 1 and not body.submission_ids:
+            q_emails = await CompetitionRoundService.get_qualified_emails_for_round(comp_match, target_round)
+            sub_and.append(ci_email_in_query(list(q_emails), field="user_email"))
     if body.submission_ids:
         target_oids = [ObjectId(x) for x in body.submission_ids if ObjectId.is_valid(str(x))]
         target_strs = [str(x).strip() for x in body.submission_ids if str(x).strip()]
-        sub_filter["$or"] = [
+        sub_and.append({"$or": [
             {"_id": {"$in": target_oids}},
             {"_id": {"$in": target_strs}},
             {"user_email": {"$in": [x.lower() for x in target_strs]}},
-        ]
+        ]})
+    sub_filter: Dict[str, Any] = {"$and": sub_and}
 
     upd_res = await competition_submission_collection.update_many(
         sub_filter,

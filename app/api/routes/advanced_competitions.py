@@ -515,27 +515,42 @@ async def check_eligibility(
 @router.get("/v1/competitions/{comp_id}/my-registration")
 async def get_my_competition_registration_status(
     comp_id: str,
+    round_number: Optional[int] = Query(None, ge=1, description="Optional round number to inspect submission status for."),
     user: dict = Depends(get_current_user)
 ):
     """
     Authoritative check for the current user's registration status in a competition.
-    Returns whether the user has actually registered, payment status, and submission state.
+    Returns whether the user has registered, payment status, round qualification,
+    and submission state strictly scoped to the requested/active round.
     """
     user_email = user.get("email")
     if not user_email:
         return {"is_registered": False, "is_confirmed": False, "status": "NOT_REGISTERED"}
 
-    # 1. Check advanced competition registration
+    c_variants: List[Any] = [str(comp_id)]
+    if ObjectId.is_valid(str(comp_id)):
+        c_variants.append(ObjectId(str(comp_id)))
+
+    comp = await competition_collection.find_one({"_id": ObjectId(str(comp_id))}) if ObjectId.is_valid(str(comp_id)) else None
+    if not comp:
+        comp = await competition_collection.find_one({"$or": [{"_id": str(comp_id)}, {"id": str(comp_id)}]})
+
+    from app.services.competition_round_service import CompetitionRoundService
+    rounds = CompetitionRoundService.normalize_competition_rounds(comp or {})
+    curr_round = int((comp or {}).get("current_round") or 1)
+    target_round = int(round_number or curr_round)
+
+    # 1. Check advanced competition registration (case-insensitive email)
     existing = await competition_registration_collection.find_one({
-        "competition_id": str(comp_id),
-        "user_email": user_email
+        "competition_id": {"$in": c_variants},
+        "$or": [{"user_email": ci_email_eq(user_email)}, {"email": ci_email_eq(user_email)}],
     })
 
     # 2. Check legacy registration collection fallback
     if not existing:
         existing = await registration_collection.find_one({
-            "activity_id": str(comp_id),
-            "email": user_email,
+            "activity_id": {"$in": c_variants},
+            "email": ci_email_eq(user_email),
             "activity_type": "competition"
         })
 
@@ -543,7 +558,11 @@ async def get_my_competition_registration_status(
         return {
             "is_registered": False,
             "is_confirmed": False,
-            "status": "NOT_REGISTERED"
+            "status": "NOT_REGISTERED",
+            "current_round": curr_round,
+            "round_number": target_round,
+            "total_rounds": len(rounds),
+            "rounds": rounds,
         }
 
     is_confirmed = (
@@ -552,13 +571,22 @@ async def get_my_competition_registration_status(
         or existing.get("is_confirmed") is True
     )
 
-    # Pick authoritative submission (preferring real media files over empty live-stage placeholders)
-    c_variants: List[Any] = [str(comp_id)]
-    if ObjectId.is_valid(str(comp_id)):
-        c_variants.append(ObjectId(str(comp_id)))
+    is_qualified_for_round = CompetitionRoundService.is_registration_qualified_for_round(existing, target_round)
+    qualified_rounds = sorted({
+        int(x) for x in (existing.get("qualified_rounds") or [1]) if str(x).isdigit()
+    })
+    if not qualified_rounds:
+        qualified_rounds = [1]
+    round_status = str(existing.get("round_status") or ("QUALIFIED" if is_qualified_for_round else "ELIMINATED")).upper()
+    active_round_cfg = next((r for r in rounds if r["round_number"] == target_round), None)
+
+    # Pick authoritative submission STRICTLY for target_round (Round 1 photos do NOT count as Round 2 submissions)
     matching_subs = await competition_submission_collection.find({
-        "competition_id": {"$in": c_variants},
-        "user_email": {"$regex": f"^{re.escape(user_email)}$", "$options": "i"},
+        "$and": [
+            {"competition_id": {"$in": c_variants}},
+            {"user_email": ci_email_eq(user_email)},
+            CompetitionRoundService.build_round_filter(target_round),
+        ]
     }).to_list(length=20)
     sub = None
     for candidate in matching_subs:
@@ -576,11 +604,23 @@ async def get_my_competition_registration_status(
         "cash_payment": bool(existing.get("cash_payment", False)),
         "cash_status": existing.get("cash_status", ""),
         "registration_reference": existing.get("registration_reference") or existing.get("order_reference"),
+        "current_round": curr_round,
+        "current_round_name": active_round_cfg.get("name") if active_round_cfg else f"Round {target_round}",
+        "round_number": target_round,
+        "total_rounds": len(rounds),
+        "rounds": rounds,
+        "qualified_rounds": qualified_rounds,
+        "round_status": round_status,
+        "is_qualified_for_current_round": is_qualified_for_round,
+        "can_submit": bool(is_confirmed and is_qualified_for_round and not (comp or {}).get("results_published")),
         "has_submitted": has_media,
         "submission_id": str(sub["_id"]) if sub else None,
         "submission_files": media_meta["files"] if sub else {},
         "submission_url": media_meta["submission_url"] if sub else None,
         "audio_url": media_meta["audio_url"] if sub else None,
+        "video_url": media_meta.get("video_url") if sub else None,
+        "title": sub.get("title") if sub else None,
+        "description": sub.get("description") if sub else None,
         "submitted_at": (sub.get("submitted_at") or sub.get("created_at")) if sub else None,
         "updated_at": sub.get("updated_at") if sub else None,
         "registered_at": existing.get("registered_at") or existing.get("created_at")
@@ -991,6 +1031,7 @@ async def submit_files(
     field_names: str = Form(..., description="JSON-encoded array of strings or comma-separated list of field names matching dynamic fields"),
     title: Optional[str] = Form(None, description="Optional title/name of the submitted entry or artwork"),
     description: Optional[str] = Form(None, description="Optional description or caption for the submission"),
+    round_number: Optional[int] = Form(None, description="Optional target round number (defaults to active competition round)"),
     user: dict = Depends(get_current_user),
 ):
     """
@@ -1054,6 +1095,14 @@ async def submit_files(
         if not legacy_reg:
             raise HTTPException(status_code=403, detail="Confirmed registration required to submit.")
         reg = legacy_reg
+
+    from app.services.competition_round_service import CompetitionRoundService
+    target_round = int(round_number or comp.get("current_round") or 1)
+    if target_round > 1 and not CompetitionRoundService.is_registration_qualified_for_round(reg, target_round):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Only contestants qualified for Round {target_round} can submit an entry for this round."
+        )
 
     # Dynamic Fields and Competition Submission Settings Check
     comp = enrich_competition_submission_config(comp)
@@ -1308,13 +1357,16 @@ async def submit_files(
 
         uploaded_urls[norm_field_name] = cloud_url
 
-    # Check existing submission (including any live-stage record) to replace/merge cleanly
+    # Check existing submission STRICTLY for target_round (never overwrite Round 1 photo when uploading Round 2!)
     c_variants: List[Any] = [str(comp_id)]
     if ObjectId.is_valid(str(comp_id)):
         c_variants.append(ObjectId(str(comp_id)))
     existing_candidates = await competition_submission_collection.find({
-        "competition_id": {"$in": c_variants},
-        "user_email": {"$regex": f"^{re.escape(user_email)}$", "$options": "i"},
+        "$and": [
+            {"competition_id": {"$in": c_variants}},
+            {"user_email": {"$regex": f"^{re.escape(user_email)}$", "$options": "i"}},
+            CompetitionRoundService.build_round_filter(target_round),
+        ]
     }).to_list(length=20)
     existing_sub = None
     for candidate in existing_candidates:
@@ -1363,6 +1415,7 @@ async def submit_files(
             "artwork_url": primary_media_url,
             "image_url": primary_media_url,
             "category": sub_category,
+            "round_number": target_round,
             "date_of_birth": sub_dob,
             "age": sub_age,
             "status": existing_sub.get("status") if existing_sub.get("status") in ("APPROVED", "Scored") else SubmissionStatus.SUBMITTED.value,
@@ -1389,6 +1442,7 @@ async def submit_files(
             "registration_id": str(reg.get("_id") or ""),
             "registration_reference": reg.get("registration_reference") or f"CRG-{str(reg.get('_id', ''))[:8]}",
             "category": sub_category,
+            "round_number": target_round,
             "date_of_birth": sub_dob,
             "age": sub_age,
             "title": clean_title,
@@ -1416,6 +1470,7 @@ async def submit_files(
             {"competition_id": str(comp_id), "user_email": {"$regex": f"^{re.escape(user_email)}$", "$options": "i"}},
             {"$set": {
                 "submission_id": sub_id,
+                f"round_submissions.{target_round}": sub_id,
                 "has_submitted": True,
                 "submitted_at": now_utc,
                 "submission_url": primary_sub_url,
@@ -1442,6 +1497,10 @@ async def submit_files(
 
     FastCache.delete(f"pub_live_stage_{comp_id}")
     FastCache.delete(f"pub_live_stage_{c_id}")
+    FastCache.delete(f"pub_lb_{comp_id}")
+    FastCache.delete(f"pub_lb_{c_id}")
+    FastCache.delete(f"pub_gallery_{comp_id}")
+    FastCache.delete(f"pub_gallery_{c_id}")
 
     try:
         payload_evt = {

@@ -318,6 +318,7 @@ async def get_public_competition_submissions(
     category: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
     sort_by: Optional[str] = Query("votes", description="Sort order: 'votes', 'recent', or 'name'"),
+    round_number: Optional[int] = Query(None, ge=1, description="Round number to view (defaults to active competition round)."),
     skip: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=500),
     authorization: Optional[str] = Header(None, alias="Authorization"),
@@ -325,7 +326,8 @@ async def get_public_competition_submissions(
     """
     Public Website Endpoint:
     Returns submitted artworks / pictures for a competition ONLY after admin publishes them,
-    along with live audience vote counts and whether the current logged-in user has voted.
+    strictly scoped to the requested/active round so Round 1 photos never leak into Round 2+.
+    For rounds > 1, only submissions belonging to qualified contestants for that round are shown.
     """
     comp = None
     if ObjectId.is_valid(comp_id):
@@ -348,34 +350,46 @@ async def get_public_competition_submissions(
         comp_match.append(ObjectId(comp_id_str))
     comp_match = list({(type(x).__name__, str(x)): x for x in comp_match}.values())
 
+    rounds = CompetitionRoundService.normalize_competition_rounds(comp)
+    curr_round = int(comp.get("current_round") or 1)
+    target_round = int(round_number or curr_round)
+    is_target_round_active = (target_round == curr_round)
+
     is_gallery_published = bool(
         comp.get("submissions_published")
         or comp.get("gallery_published")
         or comp.get("public_voting_gallery_enabled")
     )
 
+    sub_and: List[Dict[str, Any]] = [
+        {"competition_id": {"$in": comp_match}},
+        {"status": {"$in": ["APPROVED", "SUBMITTED", "COMPLETED"]}},
+        CompetitionRoundService.build_round_filter(target_round),
+    ]
     if is_gallery_published:
-        sub_query: Dict[str, Any] = {
-            "competition_id": {"$in": comp_match},
-            "status": {"$in": ["APPROVED", "SUBMITTED", "COMPLETED"]},
-            "is_published_for_voting": {"$ne": False},
-        }
+        sub_and.append({"is_published_for_voting": {"$ne": False}})
     else:
-        sub_query = {
-            "competition_id": {"$in": comp_match},
-            "status": {"$in": ["APPROVED", "SUBMITTED", "COMPLETED"]},
-            "is_published_for_voting": True,
-        }
+        sub_and.append({"is_published_for_voting": True})
+
+    qualified_emails: set[str] = set()
+    if target_round > 1:
+        qualified_emails = await CompetitionRoundService.get_qualified_emails_for_round(comp_match, target_round)
 
     if category and category.strip() and category.strip().upper() != "ALL":
         import re as _re
-        sub_query["category"] = {"$regex": f"^{_re.escape(category.strip())}$", "$options": "i"}
+        sub_and.append({"category": {"$regex": f"^{_re.escape(category.strip())}$", "$options": "i"}})
 
-    visible_subs = await competition_submission_collection.find(sub_query).sort("submitted_at", -1).to_list(length=5000)
+    if target_round > 1 and not qualified_emails:
+        visible_subs: List[dict] = []
+    else:
+        if target_round > 1:
+            sub_and.append(_ci_email_in_query(list(qualified_emails), field="user_email"))
+        visible_subs = await competition_submission_collection.find({"$and": sub_and}).sort("submitted_at", -1).to_list(length=5000)
 
     voter_email = await _get_optional_voter_email(authorization)
     voting_eval = evaluate_voting_window(comp)
-    can_user_vote = bool(voting_eval["can_vote"])
+    can_vote_round = bool(voting_eval["can_vote"] and is_target_round_active)
+    can_user_vote = can_vote_round
     user_voted_targets: set[str] = set()
     user_paid_voted_targets: set[str] = set()
 
@@ -392,15 +406,11 @@ async def get_public_competition_submissions(
         if voter_has_sub or voter_has_reg:
             can_user_vote = False
         else:
-            curr_round = comp.get("current_round") or 1
             v_q: Dict[str, Any] = {
                 "competition_id": {"$in": comp_match},
                 "voter_email": _ci_email_eq(voter_email),
             }
-            if curr_round == 1:
-                v_q["$and"] = [{"$or": [{"round_number": 1}, {"round_number": {"$exists": False}}, {"round_number": None}]}]
-            else:
-                v_q["round_number"] = curr_round
+            v_q.update(CompetitionRoundService.build_round_filter(target_round))
             existing_votes = await audience_vote_collection.find(v_q).to_list(length=500)
             for ev in existing_votes:
                 is_paid_ev = bool(ev.get("is_paid_pack"))
@@ -415,10 +425,22 @@ async def get_public_competition_submissions(
                     if is_paid_ev:
                         user_paid_voted_targets.add(pid_low)
 
+    qualified_cnt_for_round = len(qualified_emails) if target_round > 1 else len(visible_subs)
+
     if not visible_subs:
+        empty_msg = (
+            f"Round {target_round} is active — waiting for qualified contestants to upload their Round {target_round} entries."
+            if (is_gallery_published and target_round > 1)
+            else ("Submissions have not been published by admin yet." if not is_gallery_published else "No submissions available yet.")
+        )
         return {
             "competition_id": comp_id_str,
             "competition_title": comp.get("title", "Competition"),
+            "round_number": target_round,
+            "current_round": curr_round,
+            "total_rounds": len(rounds),
+            "rounds": rounds,
+            "qualified_contestant_count": qualified_cnt_for_round,
             "submissions_published": bool(is_gallery_published),
             "can_view_gallery": bool(is_gallery_published),
             "audience_voting_enabled": bool(comp.get("audience_voting_enabled", False)),
@@ -438,17 +460,16 @@ async def get_public_competition_submissions(
             "submissions": [],
             "entries": [],
             "contestants": [],
-            "message": "Submissions have not been published by admin yet." if not is_gallery_published else "No submissions available yet.",
+            "message": empty_msg,
         }
 
-    # Aggregate votes for this competition (active round or overall)
-    curr_round = comp.get("current_round") or 1
-    vote_filter: Dict[str, Any] = {"competition_id": {"$in": comp_match}}
-    if comp.get("rounds") and len(comp.get("rounds", [])) > 1:
-        if curr_round == 1:
-            vote_filter["$or"] = [{"round_number": 1}, {"round_number": {"$exists": False}}, {"round_number": None}]
-        else:
-            vote_filter["round_number"] = curr_round
+    # Aggregate votes strictly for target_round
+    vote_filter: Dict[str, Any] = {
+        "$and": [
+            {"competition_id": {"$in": comp_match}},
+            CompetitionRoundService.build_round_filter(target_round),
+        ]
+    }
 
     all_votes = await audience_vote_collection.find(vote_filter).to_list(length=20000)
     sub_id_to_email = {str(s["_id"]): (s.get("user_email") or "").strip().lower() for s in visible_subs}
@@ -511,6 +532,7 @@ async def get_public_competition_submissions(
             "submission_id": s_id,
             "participant_id": em or s_id,
             "competition_id": comp_id_str,
+            "round_number": int(s.get("round_number") or 1),
             "user_name": p_name,
             "name": p_name,
             "profile_photo": str(usr.get("profile_photo") or usr.get("avatar") or ""),
@@ -555,6 +577,11 @@ async def get_public_competition_submissions(
     return {
         "competition_id": comp_id_str,
         "competition_title": comp.get("title", "Competition"),
+        "round_number": target_round,
+        "current_round": curr_round,
+        "total_rounds": len(rounds),
+        "rounds": rounds,
+        "qualified_contestant_count": qualified_cnt_for_round,
         "submissions_published": True,
         "can_view_gallery": True,
         "audience_voting_enabled": bool(comp.get("audience_voting_enabled", False)),
@@ -566,7 +593,7 @@ async def get_public_competition_submissions(
         "voting_ends_at": voting_eval["voting_ends_at"],
         "voting_remaining_seconds": voting_eval["voting_remaining_seconds"],
         "submissions_published_at": comp.get("submissions_published_at"),
-        "can_vote": bool(voting_eval["can_vote"]),
+        "can_vote": can_vote_round,
         "can_user_vote": can_user_vote,
         "can_unvote": can_user_vote,
         "total_submissions": len(entries),
@@ -653,7 +680,11 @@ async def _find_vote_competition(comp_id: str) -> dict:
     return comp
 
 
-async def _resolve_vote_target_docs(comp_id_match: List[Any], req_participant_id: str):
+async def _resolve_vote_target_docs(
+    comp_id_match: List[Any],
+    req_participant_id: str,
+    target_round: Optional[int] = None,
+):
     sub_conditions: List[Dict[str, Any]] = [
         {"user_email": _ci_email_eq(req_participant_id)} if "@" in req_participant_id else {"user_email": req_participant_id},
         {"_id": req_participant_id},
@@ -661,11 +692,22 @@ async def _resolve_vote_target_docs(comp_id_match: List[Any], req_participant_id
     if ObjectId.is_valid(req_participant_id):
         sub_conditions.append({"_id": ObjectId(req_participant_id)})
 
-    submission = await competition_submission_collection.find_one({
-        "competition_id": {"$in": comp_id_match},
-        "$or": sub_conditions,
-        "status": {"$in": ["APPROVED", "SUBMITTED", "PENDING", "COMPLETED"]}
-    })
+    submission = None
+    if target_round is not None:
+        submission = await competition_submission_collection.find_one({
+            "$and": [
+                {"competition_id": {"$in": comp_id_match}},
+                {"$or": sub_conditions},
+                {"status": {"$in": ["APPROVED", "SUBMITTED", "PENDING", "COMPLETED"]}},
+                CompetitionRoundService.build_round_filter(int(target_round)),
+            ]
+        })
+    if not submission:
+        submission = await competition_submission_collection.find_one({
+            "competition_id": {"$in": comp_id_match},
+            "$or": sub_conditions,
+            "status": {"$in": ["APPROVED", "SUBMITTED", "PENDING", "COMPLETED"]}
+        })
 
     registration = None
     if not submission:
@@ -875,10 +917,19 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
     if not req_participant_id:
         raise HTTPException(status_code=400, detail="Participant ID is required.")
 
-    submission, registration = await _resolve_vote_target_docs(comp_id_match, req_participant_id)
+    target_round = int(getattr(req, "round_number", None) or comp.get("current_round") or 1)
+    submission, registration = await _resolve_vote_target_docs(comp_id_match, req_participant_id, target_round=target_round)
 
     if not submission and not registration:
         raise HTTPException(status_code=400, detail="Participant is not an eligible contestant.")
+
+    if submission:
+        sub_round = int(submission.get("round_number") or 1)
+        if sub_round != target_round:
+            raise HTTPException(
+                status_code=400,
+                detail=f"This entry belongs to Round {sub_round} and cannot receive votes in Round {target_round}."
+            )
 
     is_gallery_published = bool(
         comp.get("submissions_published")
@@ -953,6 +1004,20 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
         )
 
     target_round = int(getattr(req, "round_number", None) or comp.get("current_round") or 1)
+
+    if target_round > 1 and target_email:
+        target_reg = registration or await competition_registration_collection.find_one({
+            "competition_id": {"$in": comp_id_match},
+            "$or": [
+                {"user_email": _ci_email_eq(target_email)},
+                {"email": _ci_email_eq(target_email)},
+            ],
+        })
+        if not CompetitionRoundService.is_registration_qualified_for_round(target_reg, target_round):
+            raise HTTPException(
+                status_code=400,
+                detail=f"This contestant is not qualified for Round {target_round}."
+            )
 
     # ── Rule 3: Prevent duplicate voting (or toggle off non-paid vote when toggle=True) ──
     canonical_pid = target_email or req_participant_id
@@ -1032,7 +1097,8 @@ async def remove_audience_vote(
     if not req_participant_id:
         raise HTTPException(status_code=400, detail="Participant ID is required.")
 
-    submission, registration = await _resolve_vote_target_docs(comp_id_match, req_participant_id)
+    target_round = int(round_number or comp.get("current_round") or 1)
+    submission, registration = await _resolve_vote_target_docs(comp_id_match, req_participant_id, target_round=target_round)
     target_email = ""
     if submission:
         target_email = (submission.get("user_email") or "").strip().lower()
@@ -1041,7 +1107,6 @@ async def remove_audience_vote(
 
     canonical_pid = target_email or req_participant_id
     sub_id_str = str(submission["_id"]) if submission else None
-    target_round = int(round_number or comp.get("current_round") or 1)
 
     dup_query = _build_round_vote_match(
         comp_id_match, voter_email, req_participant_id, canonical_pid, sub_id_str, target_round

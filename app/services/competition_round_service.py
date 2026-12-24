@@ -15,7 +15,8 @@ from typing import List, Dict, Any, Optional
 from datetime import datetime, timezone
 from bson import ObjectId
 import logging
-from app.services.competition_lifecycle import dedupe_id_variants
+from app.services.competition_lifecycle import dedupe_id_variants, ci_email_in_query
+from app.core.cache import FastCache
 
 from app.core.database import (
     competition_collection,
@@ -124,6 +125,68 @@ class CompetitionRoundService:
             }]
 
         return normalized
+
+    @classmethod
+    def build_round_filter(cls, round_number: int) -> Dict[str, Any]:
+        """
+        MongoDB filter fragment scoping submissions/votes/scores strictly to round_number.
+        Legacy documents without round_number belong exclusively to Round 1.
+        """
+        r_num = int(round_number or 1)
+        if r_num <= 1:
+            return {"$or": [{"round_number": 1}, {"round_number": {"$exists": False}}, {"round_number": None}]}
+        return {"round_number": r_num}
+
+    @classmethod
+    async def get_qualified_emails_for_round(
+        cls,
+        c_matches: List[Any],
+        round_number: int,
+    ) -> set[str]:
+        """Returns lowercased emails of contestants qualified for round_number (for round_number > 1)."""
+        r_num = int(round_number or 1)
+        if r_num <= 1:
+            return set()
+        regs = await competition_registration_collection.find(
+            {
+                "competition_id": {"$in": c_matches},
+                "$or": [
+                    {"qualified_rounds": r_num},
+                    {"highest_round": {"$gte": r_num}},
+                    {"current_round": r_num},
+                ],
+                "round_status": {"$ne": "ELIMINATED"},
+            },
+            {"user_email": 1, "email": 1},
+        ).to_list(length=5000)
+        return {
+            (r.get("user_email") or r.get("email") or "").strip().lower()
+            for r in regs
+            if (r.get("user_email") or r.get("email"))
+        }
+
+    @classmethod
+    def is_registration_qualified_for_round(
+        cls,
+        reg: Optional[dict],
+        round_number: int,
+    ) -> bool:
+        """Checks whether a registration document is qualified to compete/submit in round_number."""
+        r_num = int(round_number or 1)
+        if r_num <= 1:
+            return True
+        if not reg:
+            return False
+        if str(reg.get("round_status") or "").upper() == "ELIMINATED":
+            return False
+        q_rounds = {int(x) for x in (reg.get("qualified_rounds") or []) if str(x).isdigit()}
+        if r_num in q_rounds:
+            return True
+        if int(reg.get("highest_round") or 1) >= r_num:
+            return True
+        if int(reg.get("current_round") or 1) == r_num:
+            return True
+        return False
 
     @classmethod
     async def get_rounds(cls, comp_id: str) -> Dict[str, Any]:
@@ -306,6 +369,13 @@ class CompetitionRoundService:
             {"$set": {"live_stage": stage_update}}
         )
 
+        FastCache.delete(f"pub_lb_{c_str}")
+        FastCache.delete(f"pub_lb_{comp_id}")
+        FastCache.delete(f"pub_gallery_{c_str}")
+        FastCache.delete(f"pub_gallery_{comp_id}")
+        FastCache.delete(f"pub_rounds_{c_str}")
+        FastCache.delete(f"pub_rounds_{comp_id}")
+
         await log_admin_action(
             admin_email,
             "set_active_round",
@@ -378,11 +448,14 @@ class CompetitionRoundService:
 
         emails = list({(r.get("user_email") or r.get("email") or "").strip().lower() for r in regs if (r.get("user_email") or r.get("email"))})
 
-        # Fetch submissions
-        sub_query: Dict[str, Any] = {"competition_id": {"$in": c_matches}}
+        # Fetch submissions strictly belonging to this round (Round 1 photos never leak into Round 2+)
+        sub_and: List[Dict[str, Any]] = [
+            {"competition_id": {"$in": c_matches}},
+            cls.build_round_filter(target_r_num),
+        ]
         if emails:
-            sub_query["user_email"] = {"$in": emails}
-        subs = await competition_submission_collection.find(sub_query).to_list(length=len(emails) * 2 + 10)
+            sub_and.append(ci_email_in_query(emails, field="user_email"))
+        subs = await competition_submission_collection.find({"$and": sub_and}).to_list(length=len(emails) * 2 + 10)
         sub_map = {}
         sub_id_to_email = {}
         for s in subs:
@@ -695,8 +768,8 @@ class CompetitionRoundService:
 
         adv_or: List[Dict[str, Any]] = []
         if advancing_emails:
-            adv_or.append({"user_email": {"$in": advancing_emails}})
-            adv_or.append({"email": {"$in": advancing_emails}})
+            adv_or.append(ci_email_in_query(advancing_emails, field="user_email"))
+            adv_or.append(ci_email_in_query(advancing_emails, field="email"))
         if advancing_rids:
             adv_or.append({"_id": {"$in": [ObjectId(x) for x in advancing_rids if ObjectId.is_valid(x)]}})
             adv_or.append({"registration_reference": {"$in": advancing_rids}})
@@ -733,8 +806,8 @@ class CompetitionRoundService:
 
         elim_or: List[Dict[str, Any]] = []
         if elim_emails:
-            elim_or.append({"user_email": {"$in": elim_emails}})
-            elim_or.append({"email": {"$in": elim_emails}})
+            elim_or.append(ci_email_in_query(elim_emails, field="user_email"))
+            elim_or.append(ci_email_in_query(elim_emails, field="email"))
         if elim_rids:
             elim_or.append({"_id": {"$in": [ObjectId(x) for x in elim_rids if ObjectId.is_valid(x)]}})
             elim_or.append({"registration_reference": {"$in": elim_rids}})
@@ -788,6 +861,13 @@ class CompetitionRoundService:
                 "updated_at": now
             }}
         )
+
+        FastCache.delete(f"pub_lb_{c_str}")
+        FastCache.delete(f"pub_lb_{comp_id}")
+        FastCache.delete(f"pub_gallery_{c_str}")
+        FastCache.delete(f"pub_gallery_{comp_id}")
+        FastCache.delete(f"pub_rounds_{c_str}")
+        FastCache.delete(f"pub_rounds_{comp_id}")
 
         await log_admin_action(
             admin_email,

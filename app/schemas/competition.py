@@ -497,6 +497,11 @@ class SubmissionPublishReq(BaseModel):
         ge=0.0,
         description="Alias for voting_duration_days."
     )
+    round_number: Optional[int] = Field(
+        None,
+        ge=1,
+        description="Optional round number to scope submission publishing (defaults to active round for multi-round competitions)."
+    )
 
     @model_validator(mode="before")
     @classmethod

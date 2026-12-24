@@ -27,8 +27,8 @@ if settings.SENTRY_DSN:
         environment=settings.SENTRY_ENVIRONMENT,
         release=os.getenv("RENDER_GIT_COMMIT") or os.getenv("SENTRY_RELEASE"),
         data_collection={"user_info": True},
-        traces_sample_rate=1.0 if _is_dev else 0.1,
-        profile_session_sample_rate=1.0 if _is_dev else 0.1,
+        traces_sample_rate=1.0 if _is_dev else float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0.02")),
+        profile_session_sample_rate=1.0 if _is_dev else float(os.getenv("SENTRY_PROFILES_SAMPLE_RATE", "0.0")),
         profile_lifecycle="trace",
         integrations=[
             StarletteIntegration(),
@@ -168,9 +168,11 @@ async def startup_event():
     ExpiryWorker.start(interval_seconds=3600)
     # Start background notification scheduler worker
     NotificationSchedulerWorker.start(interval_seconds=settings.NOTIFICATION_SCHEDULER_INTERVAL_SECONDS)
-    # Start automated payment reconciliation and crash recovery worker (every 5 minutes)
+    # Start automated payment reconciliation and crash recovery worker (default every 15 minutes)
     from app.services.payment_reconciliation import PaymentReconciliationService
-    PaymentReconciliationService.start_worker(interval_seconds=300)
+    PaymentReconciliationService.start_worker(
+        interval_seconds=max(60, int(os.getenv("PAYMENT_RECONCILE_INTERVAL_SECONDS", "900")))
+    )
 
 
 @app.on_event("shutdown")

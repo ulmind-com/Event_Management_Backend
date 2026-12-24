@@ -206,9 +206,10 @@ def setup_grafana_telemetry(
             headers=headers,
             timeout=5,
         )
+        metric_interval_ms = max(5000, int(os.getenv("GRAFANA_METRIC_EXPORT_INTERVAL_MS", "60000")))
         reader = PeriodicExportingMetricReader(
             metric_exporter,
-            export_interval_millis=5000,
+            export_interval_millis=metric_interval_ms,
         )
         latency_view = View(
             instrument_name="uti.http.request.duration",
@@ -247,7 +248,8 @@ def setup_grafana_telemetry(
             unit="1",
         )
 
-        # OTLP structured log exporter -> Grafana Cloud Loki (2s fast flush for live tail)
+        # OTLP structured log exporter -> Grafana Cloud Loki (batched every 30s to minimize egress)
+        log_flush_ms = max(2000, int(os.getenv("GRAFANA_LOG_FLUSH_INTERVAL_MS", "30000")))
         log_exporter = OTLPLogExporter(
             endpoint=f"{base_ep}/v1/logs",
             headers=headers,
@@ -255,7 +257,7 @@ def setup_grafana_telemetry(
         )
         log_provider = LoggerProvider(resource=resource_attrs)
         log_provider.add_log_record_processor(
-            BatchLogRecordProcessor(log_exporter, schedule_delay_millis=2000, max_export_batch_size=128)
+            BatchLogRecordProcessor(log_exporter, schedule_delay_millis=log_flush_ms, max_export_batch_size=128)
         )
         otel_logs.set_logger_provider(log_provider)
         otel_logger = log_provider.get_logger("uti.backend.logs", "1.0.0")
@@ -289,8 +291,13 @@ def setup_grafana_telemetry(
                 client_ip = _extract_client_ip(request)
                 user_agent = (request.headers.get("user-agent") or "")[:80]
 
-                # Exclude /health polling pings from polluting RPS/availability/request stream
-                if endpoint not in ("/health", "/api/health"):
+                # Exclude health/root/cron pings from polluting metrics or burning outbound egress
+                skip_telemetry = (
+                    endpoint in ("/health", "/api/health", "/", "/favicon.ico", "/robots.txt")
+                    or (endpoint in ("/razorpay/webhook", "/api/razorpay/webhook") and method == "GET")
+                )
+                if not skip_telemetry:
+                    log_all_requests = os.getenv("GRAFANA_LOG_ALL_REQUESTS", "false").lower() in ("true", "1", "yes")
                     req_counter.add(
                         1,
                         {
@@ -325,7 +332,7 @@ def setup_grafana_telemetry(
                         _req_logger.error(msg, extra=log_extra)
                     elif status_code >= 400 or elapsed >= 1.5:
                         _req_logger.warning(msg, extra=log_extra)
-                    else:
+                    elif log_all_requests:
                         _req_logger.info(msg, extra=log_extra)
 
     _telemetry_initialized = True

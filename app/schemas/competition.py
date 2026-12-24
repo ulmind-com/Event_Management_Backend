@@ -430,6 +430,7 @@ class VoteReq(BaseModel):
     is_paid_pack: bool = False
     payment_reference: Optional[str] = None
     round_number: Optional[int] = Field(None, description="Round number for which vote is given. Defaults to active competition round.")
+    toggle: bool = Field(False, description="If true, removes the user's existing non-paid vote instead of failing with 400 (Facebook-style like/unlike toggle).")
 
 
 # ── Advanced Judging Schemas ──

@@ -377,6 +377,7 @@ async def get_public_competition_submissions(
     voting_eval = evaluate_voting_window(comp)
     can_user_vote = bool(voting_eval["can_vote"])
     user_voted_targets: set[str] = set()
+    user_paid_voted_targets: set[str] = set()
 
     if voter_email:
         # Participants of this competition cannot vote (case-insensitive email lookup)
@@ -402,10 +403,17 @@ async def get_public_competition_submissions(
                 v_q["round_number"] = curr_round
             existing_votes = await audience_vote_collection.find(v_q).to_list(length=500)
             for ev in existing_votes:
+                is_paid_ev = bool(ev.get("is_paid_pack"))
                 if ev.get("submission_id"):
-                    user_voted_targets.add(str(ev["submission_id"]).strip().lower())
+                    sid_low = str(ev["submission_id"]).strip().lower()
+                    user_voted_targets.add(sid_low)
+                    if is_paid_ev:
+                        user_paid_voted_targets.add(sid_low)
                 if ev.get("participant_id"):
-                    user_voted_targets.add(str(ev["participant_id"]).strip().lower())
+                    pid_low = str(ev["participant_id"]).strip().lower()
+                    user_voted_targets.add(pid_low)
+                    if is_paid_ev:
+                        user_paid_voted_targets.add(pid_low)
 
     if not visible_subs:
         return {
@@ -424,6 +432,7 @@ async def get_public_competition_submissions(
             "submissions_published_at": comp.get("submissions_published_at"),
             "can_vote": False,
             "can_user_vote": can_user_vote and bool(is_gallery_published),
+            "can_unvote": can_user_vote and bool(is_gallery_published),
             "total_submissions": 0,
             "total_votes": 0,
             "submissions": [],
@@ -491,6 +500,9 @@ async def get_public_competition_submissions(
             or usr.get("kyc_status") == "VERIFIED"
         )
         has_voted = bool(s_id.lower() in user_voted_targets or (em and em in user_voted_targets))
+        is_paid_vote = bool(
+            s_id.lower() in user_paid_voted_targets or (em and em in user_paid_voted_targets)
+        )
         v_power = vote_power_by_email.get(em, 0)
         v_cnt = vote_count_by_email.get(em, 0)
 
@@ -523,6 +535,8 @@ async def get_public_competition_submissions(
             "audience_votes": v_power,
             "vote_count": v_cnt,
             "has_voted": has_voted,
+            "is_paid_vote": is_paid_vote,
+            "can_unvote": bool(can_user_vote and has_voted and not is_paid_vote),
             "submitted_at": s.get("submitted_at"),
             "published_at": s.get("published_at"),
         })
@@ -554,6 +568,7 @@ async def get_public_competition_submissions(
         "submissions_published_at": comp.get("submissions_published_at"),
         "can_vote": bool(voting_eval["can_vote"]),
         "can_user_vote": can_user_vote,
+        "can_unvote": can_user_vote,
         "total_submissions": len(entries),
         "total_votes": sum(vote_power_by_email.values()),
         "skip": skip,
@@ -619,9 +634,15 @@ async def get_live_voting(user: dict = Depends(get_current_user)):
         })
     return res
 
-@router.post("/competitions/{comp_id}/vote")
-async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(get_current_user)):
-    """Allows an authenticated user to submit a vote if voting is OPEN."""
+def _comp_id_match_variants(comp: dict, comp_id: str) -> tuple[str, List[Any]]:
+    comp_id_str = str(comp["_id"])
+    comp_id_match: List[Any] = [comp_id_str, comp_id]
+    if ObjectId.is_valid(comp_id_str):
+        comp_id_match.append(ObjectId(comp_id_str))
+    return comp_id_str, dedupe_id_variants(comp_id_match)
+
+
+async def _find_vote_competition(comp_id: str) -> dict:
     comp = None
     if ObjectId.is_valid(comp_id):
         comp = await competition_collection.find_one({"_id": ObjectId(comp_id)})
@@ -629,26 +650,10 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
         comp = await competition_collection.find_one({"_id": comp_id})
     if not comp:
         raise HTTPException(status_code=404, detail="Competition not found")
-    
-    voting_eval = evaluate_voting_window(comp)
-    if not voting_eval["can_vote"]:
-        raise HTTPException(status_code=400, detail=voting_eval["reason"])
+    return comp
 
-    comp_id_str = str(comp["_id"])
-    comp_id_match = [comp_id_str, comp_id]
-    if ObjectId.is_valid(comp_id_str):
-        comp_id_match.append(ObjectId(comp_id_str))
 
-    voter_email = (user.get("email") or "").strip().lower()
-    if not voter_email:
-        raise HTTPException(status_code=401, detail="Voter email not found in session.")
-    voter_user_id = str(user.get("_id") or "").strip()
-
-    req_participant_id = (req.participant_id or "").strip()
-    if not req_participant_id:
-        raise HTTPException(status_code=400, detail="Participant ID is required.")
-
-    # Look up target contestant / submission (case-insensitive on email)
+async def _resolve_vote_target_docs(comp_id_match: List[Any], req_participant_id: str):
     sub_conditions: List[Dict[str, Any]] = [
         {"user_email": _ci_email_eq(req_participant_id)} if "@" in req_participant_id else {"user_email": req_participant_id},
         {"_id": req_participant_id},
@@ -657,7 +662,7 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
         sub_conditions.append({"_id": ObjectId(req_participant_id)})
 
     submission = await competition_submission_collection.find_one({
-        "competition_id": {"$in": comp_id_match}, 
+        "competition_id": {"$in": comp_id_match},
         "$or": sub_conditions,
         "status": {"$in": ["APPROVED", "SUBMITTED", "PENDING", "COMPLETED"]}
     })
@@ -676,6 +681,201 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
             "competition_id": {"$in": comp_id_match},
             "$or": reg_conditions
         })
+
+    return submission, registration
+
+
+def _build_round_vote_match(
+    comp_id_match: List[Any],
+    voter_email: str,
+    req_participant_id: str,
+    canonical_pid: str,
+    sub_id_str: Optional[str],
+    target_round: int,
+) -> Dict[str, Any]:
+    dup_filters: List[Dict[str, Any]] = [
+        {"participant_id": _ci_email_eq(req_participant_id)} if "@" in req_participant_id else {"participant_id": req_participant_id},
+        {"participant_id": _ci_email_eq(canonical_pid)} if "@" in canonical_pid else {"participant_id": canonical_pid},
+    ]
+    if sub_id_str:
+        dup_filters.append({"participant_id": sub_id_str})
+        dup_filters.append({"submission_id": sub_id_str})
+
+    dup_query: Dict[str, Any] = {
+        "competition_id": {"$in": comp_id_match},
+        "$or": dup_filters,
+        "voter_email": _ci_email_eq(voter_email),
+    }
+    if target_round == 1:
+        dup_query["$and"] = [{"$or": [{"round_number": 1}, {"round_number": {"$exists": False}}, {"round_number": None}]}]
+    else:
+        dup_query["round_number"] = target_round
+    return dup_query
+
+
+async def _invalidate_vote_caches_and_broadcast(comp_id_str: str, comp_id: str, target_round: int) -> None:
+    FastCache.delete(f"pub_lb_{comp_id_str}")
+    FastCache.delete(f"pub_lb_{comp_id}")
+    FastCache.delete(f"pub_gallery_{comp_id_str}")
+    FastCache.delete(f"pub_gallery_{comp_id}")
+    from app.core.websocket import ws_manager
+    await ws_manager.broadcast_to_competition(
+        comp_id_str,
+        {"type": "LEADERBOARD_UPDATED", "round_number": target_round},
+    )
+
+
+async def _compute_contestant_vote_total(
+    comp_id_match: List[Any],
+    canonical_pid: str,
+    sub_id_str: Optional[str],
+    target_round: int,
+) -> int:
+    v_match: List[Dict[str, Any]] = [
+        {"participant_id": _ci_email_eq(canonical_pid)} if "@" in canonical_pid else {"participant_id": canonical_pid}
+    ]
+    if sub_id_str:
+        v_match.extend([{"participant_id": sub_id_str}, {"submission_id": sub_id_str}])
+    agg_match: Dict[str, Any] = {
+        "competition_id": {"$in": comp_id_match},
+        "$or": v_match,
+    }
+    if target_round == 1:
+        agg_match["$and"] = [{"$or": [{"round_number": 1}, {"round_number": {"$exists": False}}, {"round_number": None}]}]
+    else:
+        agg_match["round_number"] = target_round
+
+    agg = await audience_vote_collection.aggregate([
+        {"$match": agg_match},
+        {"$group": {"_id": None, "total": {"$sum": {"$ifNull": ["$voting_power", 1]}}}}
+    ]).to_list(1)
+    return int(agg[0]["total"]) if agg else 0
+
+
+async def _remove_non_paid_vote(
+    comp_id_str: str,
+    comp_id: str,
+    comp_id_match: List[Any],
+    dup_query: Dict[str, Any],
+    canonical_pid: str,
+    sub_id_str: Optional[str],
+    target_round: int,
+) -> Dict[str, Any]:
+    non_paid_query = {**dup_query, "is_paid_pack": {"$ne": True}}
+    non_paid_docs = await audience_vote_collection.find(non_paid_query).to_list(length=20)
+    if not non_paid_docs:
+        any_existing = await audience_vote_collection.find_one(dup_query)
+        if any_existing and any_existing.get("is_paid_pack"):
+            raise HTTPException(status_code=400, detail="Paid vote packs cannot be unvoted.")
+        raise HTTPException(status_code=404, detail="You have not voted for this contestant in this round.")
+
+    removed_votes = sum(int(d.get("voting_power") or 1) for d in non_paid_docs)
+    ids_to_delete = [d["_id"] for d in non_paid_docs if d.get("_id") is not None]
+    await audience_vote_collection.delete_many({"_id": {"$in": ids_to_delete}})
+
+    await _invalidate_vote_caches_and_broadcast(comp_id_str, comp_id, target_round)
+    updated_votes = await _compute_contestant_vote_total(comp_id_match, canonical_pid, sub_id_str, target_round)
+
+    return {
+        "message": "Vote removed successfully",
+        "action": "unvoted",
+        "voted": False,
+        "has_voted": False,
+        "round_number": target_round,
+        "submission_id": sub_id_str,
+        "participant_id": canonical_pid,
+        "removed_votes": removed_votes,
+        "audience_votes": updated_votes,
+    }
+
+
+@router.get("/competitions/{comp_id}/my-votes")
+async def get_my_competition_votes(
+    comp_id: str,
+    round_number: Optional[int] = Query(None),
+    user: dict = Depends(get_current_user),
+):
+    """Returns the authenticated user's votes for a competition/round along with backend can_vote/can_unvote flags."""
+    comp = await _find_vote_competition(comp_id)
+    comp_id_str, comp_id_match = _comp_id_match_variants(comp, comp_id)
+    voter_email = (user.get("email") or "").strip().lower()
+    if not voter_email:
+        raise HTTPException(status_code=401, detail="Voter email not found in session.")
+
+    voting_eval = evaluate_voting_window(comp)
+    target_round = int(round_number or comp.get("current_round") or 1)
+
+    v_q: Dict[str, Any] = {
+        "competition_id": {"$in": comp_id_match},
+        "voter_email": _ci_email_eq(voter_email),
+    }
+    if target_round == 1:
+        v_q["$and"] = [{"$or": [{"round_number": 1}, {"round_number": {"$exists": False}}, {"round_number": None}]}]
+    else:
+        v_q["round_number"] = target_round
+
+    docs = await audience_vote_collection.find(v_q).to_list(length=500)
+    voted_pids: List[str] = []
+    voted_sids: List[str] = []
+    voted_ids_set: set[str] = set()
+    votes_out: List[Dict[str, Any]] = []
+    can_window_vote = bool(voting_eval["can_vote"])
+
+    for d in docs:
+        pid = str(d.get("participant_id") or "").strip()
+        sid = str(d.get("submission_id") or "").strip()
+        is_paid = bool(d.get("is_paid_pack"))
+        if pid:
+            voted_pids.append(pid)
+            voted_ids_set.add(pid)
+            voted_ids_set.add(pid.lower())
+        if sid:
+            voted_sids.append(sid)
+            voted_ids_set.add(sid)
+            voted_ids_set.add(sid.lower())
+        votes_out.append({
+            "participant_id": pid or None,
+            "submission_id": sid or None,
+            "is_paid_pack": is_paid,
+            "voting_power": int(d.get("voting_power") or 1),
+            "round_number": int(d.get("round_number") or target_round),
+            "can_unvote": bool(can_window_vote and not is_paid),
+        })
+
+    return {
+        "competition_id": comp_id_str,
+        "round_number": target_round,
+        "voting_status": voting_eval["effective_voting_status"],
+        "can_vote": can_window_vote,
+        "can_unvote": can_window_vote,
+        "voted_participant_ids": sorted(set(voted_pids)),
+        "voted_submission_ids": sorted(set(voted_sids)),
+        "voted_ids": sorted(voted_ids_set),
+        "votes": votes_out,
+    }
+
+
+@router.post("/competitions/{comp_id}/vote")
+async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(get_current_user)):
+    """Allows an authenticated user to submit a vote (or toggle/remove it when toggle=true) if voting is OPEN."""
+    comp = await _find_vote_competition(comp_id)
+
+    voting_eval = evaluate_voting_window(comp)
+    if not voting_eval["can_vote"]:
+        raise HTTPException(status_code=400, detail=voting_eval["reason"])
+
+    comp_id_str, comp_id_match = _comp_id_match_variants(comp, comp_id)
+
+    voter_email = (user.get("email") or "").strip().lower()
+    if not voter_email:
+        raise HTTPException(status_code=401, detail="Voter email not found in session.")
+    voter_user_id = str(user.get("_id") or "").strip()
+
+    req_participant_id = (req.participant_id or "").strip()
+    if not req_participant_id:
+        raise HTTPException(status_code=400, detail="Participant ID is required.")
+
+    submission, registration = await _resolve_vote_target_docs(comp_id_match, req_participant_id)
 
     if not submission and not registration:
         raise HTTPException(status_code=400, detail="Participant is not an eligible contestant.")
@@ -706,7 +906,6 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
         target_user_id = str(registration.get("user_id") or "").strip()
 
     # ── Rule 1: Self-Voting Prevention ──
-    # Contestants are strictly forbidden from voting for their own submission
     is_self_vote = False
     if target_email and target_email == voter_email:
         is_self_vote = True
@@ -722,7 +921,6 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
         )
 
     # ── Rule 2: Competition Participant Prevention ──
-    # A registered participant in this competition cannot cast audience votes (case-insensitive)
     voter_has_sub = await competition_submission_collection.find_one({
         "competition_id": {"$in": comp_id_match},
         "user_email": _ci_email_eq(voter_email),
@@ -754,37 +952,26 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
             detail="Participants of this competition are not eligible to vote. Audience voting is restricted to audience members and fans."
         )
 
-    target_round = getattr(req, "round_number", None) or comp.get("current_round") or 1
+    target_round = int(getattr(req, "round_number", None) or comp.get("current_round") or 1)
 
-    # ── Rule 3: Prevent duplicate voting (1 vote per user per contestant per round) ──
+    # ── Rule 3: Prevent duplicate voting (or toggle off non-paid vote when toggle=True) ──
     canonical_pid = target_email or req_participant_id
     sub_id_str = str(submission["_id"]) if submission else None
 
-    dup_filters: List[Dict[str, Any]] = [
-        {"participant_id": _ci_email_eq(req_participant_id)} if "@" in req_participant_id else {"participant_id": req_participant_id},
-        {"participant_id": _ci_email_eq(canonical_pid)} if "@" in canonical_pid else {"participant_id": canonical_pid},
-    ]
-    if sub_id_str:
-        dup_filters.append({"participant_id": sub_id_str})
-        dup_filters.append({"submission_id": sub_id_str})
-
-    dup_query = {
-        "competition_id": {"$in": comp_id_match},
-        "$or": dup_filters,
-        "voter_email": _ci_email_eq(voter_email),
-    }
-    if target_round == 1:
-        dup_query["$and"] = [{"$or": [{"round_number": 1}, {"round_number": {"$exists": False}}, {"round_number": None}]}]
-    else:
-        dup_query["round_number"] = target_round
-
+    dup_query = _build_round_vote_match(
+        comp_id_match, voter_email, req_participant_id, canonical_pid, sub_id_str, target_round
+    )
     existing_vote = await audience_vote_collection.find_one(dup_query)
     if existing_vote:
+        if getattr(req, "toggle", False) and not getattr(req, "is_paid_pack", False):
+            return await _remove_non_paid_vote(
+                comp_id_str, comp_id, comp_id_match, dup_query, canonical_pid, sub_id_str, target_round
+            )
         raise HTTPException(status_code=400, detail="You have already voted for this contestant in this round.")
-        
+
     from app.core.database import website_settings_collection
     v_settings = await website_settings_collection.find_one({"_id": "voting_settings"}) or {}
-    
+
     if getattr(req, "is_paid_pack", False):
         if not req.payment_reference:
             raise HTTPException(status_code=400, detail="Payment reference is required for paid vote packs.")
@@ -807,43 +994,61 @@ async def submit_audience_vote(comp_id: str, req: VoteReq, user: dict = Depends(
     }
     await audience_vote_collection.insert_one(vote_doc)
 
-    FastCache.delete(f"pub_lb_{comp_id_str}")
-    FastCache.delete(f"pub_lb_{comp_id}")
-    FastCache.delete(f"pub_gallery_{comp_id_str}")
-    FastCache.delete(f"pub_gallery_{comp_id}")
-    
-    from app.core.websocket import ws_manager
-    await ws_manager.broadcast_to_competition(comp_id_str, {"type": "LEADERBOARD_UPDATED", "round_number": target_round})
+    await _invalidate_vote_caches_and_broadcast(comp_id_str, comp_id, target_round)
+    updated_votes = await _compute_contestant_vote_total(comp_id_match, canonical_pid, sub_id_str, target_round)
 
-    # Compute updated vote total for target contestant filtered by target_round
-    v_match: List[Dict[str, Any]] = [
-        {"participant_id": _ci_email_eq(canonical_pid)} if "@" in canonical_pid else {"participant_id": canonical_pid}
-    ]
-    if sub_id_str:
-        v_match.extend([{"participant_id": sub_id_str}, {"submission_id": sub_id_str}])
-    agg_match: Dict[str, Any] = {
-        "competition_id": {"$in": comp_id_match},
-        "$or": v_match,
-    }
-    if target_round == 1:
-        agg_match["$and"] = [{"$or": [{"round_number": 1}, {"round_number": {"$exists": False}}, {"round_number": None}]}]
-    else:
-        agg_match["round_number"] = target_round
-
-    agg = await audience_vote_collection.aggregate([
-        {"$match": agg_match},
-        {"$group": {"_id": None, "total": {"$sum": {"$ifNull": ["$voting_power", 1]}}}}
-    ]).to_list(1)
-    updated_votes = int(agg[0]["total"]) if agg else voting_power
-    
     return {
         "message": "Vote submitted successfully",
+        "action": "voted",
+        "voted": True,
+        "has_voted": True,
         "round_number": target_round,
         "submission_id": sub_id_str,
         "participant_id": canonical_pid,
         "voting_power": voting_power,
-        "audience_votes": updated_votes,
+        "audience_votes": updated_votes or voting_power,
     }
+
+
+@router.delete("/competitions/{comp_id}/vote")
+async def remove_audience_vote(
+    comp_id: str,
+    participant_id: str = Query(..., description="Contestant email, participant_id, or submission_id to unvote"),
+    round_number: Optional[int] = Query(None, description="Round number (defaults to active competition round)"),
+    user: dict = Depends(get_current_user),
+):
+    """Allows an authenticated user to remove (unvote) their existing non-paid vote while voting is OPEN."""
+    comp = await _find_vote_competition(comp_id)
+    voting_eval = evaluate_voting_window(comp)
+    if not voting_eval["can_vote"]:
+        raise HTTPException(status_code=400, detail=voting_eval["reason"])
+
+    comp_id_str, comp_id_match = _comp_id_match_variants(comp, comp_id)
+    voter_email = (user.get("email") or "").strip().lower()
+    if not voter_email:
+        raise HTTPException(status_code=401, detail="Voter email not found in session.")
+
+    req_participant_id = (participant_id or "").strip()
+    if not req_participant_id:
+        raise HTTPException(status_code=400, detail="Participant ID is required.")
+
+    submission, registration = await _resolve_vote_target_docs(comp_id_match, req_participant_id)
+    target_email = ""
+    if submission:
+        target_email = (submission.get("user_email") or "").strip().lower()
+    elif registration:
+        target_email = (registration.get("user_email") or registration.get("email") or "").strip().lower()
+
+    canonical_pid = target_email or req_participant_id
+    sub_id_str = str(submission["_id"]) if submission else None
+    target_round = int(round_number or comp.get("current_round") or 1)
+
+    dup_query = _build_round_vote_match(
+        comp_id_match, voter_email, req_participant_id, canonical_pid, sub_id_str, target_round
+    )
+    return await _remove_non_paid_vote(
+        comp_id_str, comp_id, comp_id_match, dup_query, canonical_pid, sub_id_str, target_round
+    )
 
 def _paginate_leaderboard_payload(
     payload: Dict[str, Any],

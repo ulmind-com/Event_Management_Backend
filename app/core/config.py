@@ -103,5 +103,19 @@ class Settings:
     GRAFANA_OTLP_ENDPOINT = os.getenv("GRAFANA_OTLP_ENDPOINT", "")
     GRAFANA_OTLP_AUTH_HEADER = os.getenv("GRAFANA_OTLP_AUTH_HEADER", "")
 
+    # Background worker toggles & startup delays (prevents DB/API spikes on restart)
+    EXPIRY_WORKER_ENABLED = os.getenv("EXPIRY_WORKER_ENABLED", "true").lower() in ("true", "1", "yes")
+    EXPIRY_WORKER_INITIAL_DELAY_SECONDS = max(0, int(os.getenv("EXPIRY_WORKER_INITIAL_DELAY_SECONDS", "120")))
+    NOTIFICATION_SCHEDULER_INITIAL_DELAY_SECONDS = max(0, int(os.getenv("NOTIFICATION_SCHEDULER_INITIAL_DELAY_SECONDS", "60")))
+    PAYMENT_RECONCILE_ENABLED = os.getenv("PAYMENT_RECONCILE_ENABLED", "true").lower() in ("true", "1", "yes")
+    PAYMENT_RECONCILE_INITIAL_DELAY_SECONDS = max(0, int(os.getenv("PAYMENT_RECONCILE_INITIAL_DELAY_SECONDS", "180")))
+
+    # OpenAPI / Swagger UI (disabled in production by default to stop 1.1 MB bot crawls)
+    _DEFAULT_ENABLE_DOCS = "false" if (
+        os.getenv("ENVIRONMENT", "").lower() in ("production", "prod")
+        or os.getenv("RENDER", "") != ""
+    ) else "true"
+    ENABLE_DOCS = os.getenv("ENABLE_DOCS", _DEFAULT_ENABLE_DOCS).lower() in ("true", "1", "yes")
+
 settings = Settings()
 

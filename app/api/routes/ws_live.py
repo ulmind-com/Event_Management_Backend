@@ -79,10 +79,11 @@ async def websocket_public_leaderboard(websocket: WebSocket, comp_id: str):
     try:
         c_str = str(comp_id).strip()
         comp = None
+        _comp_proj = {"_id": 1, "results_published": 1, "result_status": 1, "score_visible_for_public": 1, "leaderboard_published": 1, "public_leaderboard_enabled": 1}
         if ObjectId.is_valid(c_str):
-            comp = await competition_collection.find_one({"_id": ObjectId(c_str)})
+            comp = await competition_collection.find_one({"_id": ObjectId(c_str)}, _comp_proj)
         if not comp:
-            comp = await competition_collection.find_one({"$or": [{"_id": c_str}, {"id": c_str}]})
+            comp = await competition_collection.find_one({"$or": [{"_id": c_str}, {"id": c_str}]}, _comp_proj)
 
         is_pub = is_public_leaderboard_enabled(comp)
         results = []

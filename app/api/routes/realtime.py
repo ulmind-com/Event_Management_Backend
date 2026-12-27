@@ -103,7 +103,7 @@ async def realtime_websocket(websocket: WebSocket):
                             await event_bus.unsubscribe(queue, subscribed_channels)
                             subscribed_channels.clear()
                             subscribed_channels.extend(new_channels)
-                            await event_bus.subscribe(subscribed_channels)
+                            await event_bus.register_queue(queue, subscribed_channels)
                             await websocket.send_json({"event": "subscribed", "channels": subscribed_channels})
                 except json.JSONDecodeError:
                     pass

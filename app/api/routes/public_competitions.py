@@ -143,7 +143,10 @@ async def get_public_final_present_participants(
         emails = list({(r.get("user_email") or r.get("email") or "").strip().lower() for r in present_regs if (r.get("user_email") or r.get("email"))})
         users_map = {}
         if emails:
-            usrs = await user_collection.find(_ci_email_in_query(emails)).to_list(length=len(emails) * 2)
+            usrs = await user_collection.find(
+                _ci_email_in_query(emails),
+                {"email": 1, "full_name": 1, "name": 1, "profile_photo": 1, "avatar": 1},
+            ).to_list(length=len(emails) * 2)
             users_map = {(u.get("email") or "").strip().lower(): u for u in usrs}
 
         live_stage = comp.get("live_stage") or {}

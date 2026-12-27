@@ -45,6 +45,9 @@ app = FastAPI(
     title=settings.PROJECT_NAME,
     description="Upgrade Talents India - Talent Management Platform API",
     version="2.0.0",
+    docs_url="/docs" if settings.ENABLE_DOCS else None,
+    redoc_url="/redoc" if settings.ENABLE_DOCS else None,
+    openapi_url="/openapi.json" if settings.ENABLE_DOCS else None,
 )
 
 # Rate limit error handler
@@ -100,7 +103,7 @@ setup_grafana_telemetry(
 
 @app.get("/", tags=["root"])
 def root():
-    return {"message": "Upgrade Talents India API is running", "docs": "/docs"}
+    return {"message": "Upgrade Talents India API is running", "status": "ok"}
 
 @app.get("/health", tags=["root"])
 @app.get("/api/health", tags=["root"])
@@ -170,14 +173,24 @@ async def startup_event():
     _startup_warm_task = asyncio.create_task(_background_startup_warm_and_indexes())
 
     # Start background coin expiry worker (runs periodically, fully idempotent)
-    ExpiryWorker.start(interval_seconds=3600)
+    if settings.EXPIRY_WORKER_ENABLED:
+        ExpiryWorker.start(
+            interval_seconds=max(300, int(os.getenv("EXPIRY_WORKER_INTERVAL_SECONDS", "3600"))),
+            initial_delay_seconds=settings.EXPIRY_WORKER_INITIAL_DELAY_SECONDS,
+        )
     # Start background notification scheduler worker
-    NotificationSchedulerWorker.start(interval_seconds=settings.NOTIFICATION_SCHEDULER_INTERVAL_SECONDS)
+    if settings.NOTIFICATION_SCHEDULER_ENABLED:
+        NotificationSchedulerWorker.start(
+            interval_seconds=max(60, settings.NOTIFICATION_SCHEDULER_INTERVAL_SECONDS),
+            initial_delay_seconds=settings.NOTIFICATION_SCHEDULER_INITIAL_DELAY_SECONDS,
+        )
     # Start automated payment reconciliation and crash recovery worker (default every 15 minutes)
-    from app.services.payment_reconciliation import PaymentReconciliationService
-    PaymentReconciliationService.start_worker(
-        interval_seconds=max(60, int(os.getenv("PAYMENT_RECONCILE_INTERVAL_SECONDS", "900")))
-    )
+    if settings.PAYMENT_RECONCILE_ENABLED:
+        from app.services.payment_reconciliation import PaymentReconciliationService
+        PaymentReconciliationService.start_worker(
+            interval_seconds=max(120, int(os.getenv("PAYMENT_RECONCILE_INTERVAL_SECONDS", "900"))),
+            initial_delay_seconds=settings.PAYMENT_RECONCILE_INITIAL_DELAY_SECONDS,
+        )
 
 
 @app.on_event("shutdown")

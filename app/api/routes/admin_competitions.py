@@ -1357,8 +1357,8 @@ async def publish_results(comp_id: str, admin: dict = Depends(get_current_admin)
         comp = await competition_collection.find_one({"_id": ObjectId(comp_id)})
         comp_title = comp.get("title", "Competition") if comp else "Competition"
 
-        regs = await competition_registration_collection.find({"competition_id": comp_id}).to_list(2000)
-        subs = await competition_submission_collection.find({"competition_id": comp_id}).to_list(2000)
+        regs = await competition_registration_collection.find({"competition_id": comp_id}, {"user_email": 1}).to_list(2000)
+        subs = await competition_submission_collection.find({"competition_id": comp_id}, {"user_email": 1}).to_list(2000)
         recipients = list(set([r["user_email"] for r in regs if r.get("user_email")] + [s["user_email"] for s in subs if s.get("user_email")]))
 
         if recipients:
@@ -1554,7 +1554,7 @@ async def judging_progress(comp_id: str, admin: dict = Depends(get_current_admin
     completed = total_scores + total_skips
     
     # Per-judge breakdown
-    judges = await judge_assignment_collection.find({"competition_id": {"$in": comp_matches}}).to_list(500)
+    judges = await judge_assignment_collection.find({"competition_id": {"$in": comp_matches}}, {"judge_email": 1}).to_list(500)
     judge_details = []
     for j in judges:
         email = str(j.get("judge_email") or "").strip().lower()

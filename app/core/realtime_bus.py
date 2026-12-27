@@ -30,6 +30,18 @@ class RealtimeEventBus:
         logger.debug(f"Subscribed queue to channels: {channels}. Total topics: {len(self._subscribers)}")
         return queue
 
+    async def register_queue(self, queue: asyncio.Queue, channels: List[str]):
+        """Register an existing queue on the specified channels (prevents queue leaks on re-subscribe)."""
+        async with self._lock:
+            for ch in channels:
+                clean_ch = ch.strip()
+                if not clean_ch:
+                    continue
+                if clean_ch not in self._subscribers:
+                    self._subscribers[clean_ch] = set()
+                self._subscribers[clean_ch].add(queue)
+        logger.debug(f"Registered existing queue on channels: {channels}. Total topics: {len(self._subscribers)}")
+
     async def unsubscribe(self, queue: asyncio.Queue, channels: List[str]):
         """Remove the queue from specified channels."""
         async with self._lock:

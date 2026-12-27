@@ -605,7 +605,12 @@ class PaymentReconciliationService:
     # ──────────────────────────────────────────────────────────────────────────
 
     @classmethod
-    async def _worker_loop(cls, interval_seconds: int = 300):
+    async def _worker_loop(cls, interval_seconds: int = 900, initial_delay_seconds: int = 0):
+        if initial_delay_seconds > 0:
+            try:
+                await asyncio.sleep(initial_delay_seconds)
+            except asyncio.CancelledError:
+                return
         while cls._worker_running:
             try:
                 await cls.reconcile_pending_payments()
@@ -617,12 +622,12 @@ class PaymentReconciliationService:
                 break
 
     @classmethod
-    def start_worker(cls, interval_seconds: int = 300):
+    def start_worker(cls, interval_seconds: int = 900, initial_delay_seconds: int = 0):
         if cls._worker_running:
             return
         cls._worker_running = True
-        cls._worker_task = asyncio.create_task(cls._worker_loop(interval_seconds))
-        logger.info(f"Payment Reconciliation Worker started with {interval_seconds}s cycle.")
+        cls._worker_task = asyncio.create_task(cls._worker_loop(interval_seconds, initial_delay_seconds))
+        logger.info(f"Payment Reconciliation Worker started with {interval_seconds}s cycle (initial delay {initial_delay_seconds}s).")
 
     @classmethod
     async def stop_worker(cls):

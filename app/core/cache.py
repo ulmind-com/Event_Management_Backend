@@ -63,16 +63,26 @@ class FastCache:
 
     @classmethod
     def delete(cls, prefix: str) -> int:
-        """Delete all keys starting with prefix (e.g. 'homepage', 'events', 'competitions')."""
+        """Delete all keys starting with prefix (and invalidate matching Layer 1 SWR HTTP cache entries)."""
         to_del = [k for k in cls._store if k.startswith(prefix)]
         for k in to_del:
             cls._store.pop(k, None)
+        try:
+            from app.core.http_cache import invalidate_swr_for_fastcache_prefix
+            invalidate_swr_for_fastcache_prefix(prefix)
+        except Exception:
+            pass
         return len(to_del)
 
     @classmethod
     def clear(cls) -> None:
-        """Clear all cached entries."""
+        """Clear all cached entries (including Layer 1 SWR HTTP cache)."""
         cls._store.clear()
+        try:
+            from app.core.http_cache import clear_swr_cache
+            clear_swr_cache()
+        except Exception:
+            pass
 
     @classmethod
     async def cached_or_fetch(

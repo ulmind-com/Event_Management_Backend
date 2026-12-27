@@ -9,6 +9,7 @@ from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 from app.core.config import settings
 from app.core.http_cache import PublicCacheControlMiddleware, SafeGZipMiddleware
+from app.core.rate_limiter import GlobalRateLimitMiddleware
 from app.api.api import api_router
 import asyncio
 import logging
@@ -67,8 +68,12 @@ async def global_all_exception_handler(request: Request, exc: Exception):
     response.headers["Access-Control-Allow-Headers"] = "*"
     return response
 
-# Public HTTP Cache-Control + ETag (304) and GZip egress compression
-# Order matters: inner -> outer (CORSMiddleware outermost so 304 & errors get CORS headers)
+# Layered API Architecture (outer -> inner execution order):
+#   CORSMiddleware -> SafeGZipMiddleware
+#     -> Layer 1: PublicCacheControlMiddleware (Stale-While-Revalidate + ETag/304 Cache)
+#     -> Layer 2: GlobalRateLimitMiddleware (Sliding-Window IP Rate Limiter)
+#     -> Layer 3: FastAPI API Gateway (Routers -> Bounded FastCache -> MongoDB)
+app.add_middleware(GlobalRateLimitMiddleware)
 app.add_middleware(PublicCacheControlMiddleware)
 app.add_middleware(SafeGZipMiddleware, minimum_size=500)
 
@@ -79,7 +84,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["ETag"],
+    expose_headers=["ETag", "X-Cache", "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Tier", "Retry-After"],
 )
 
 app.include_router(api_router, prefix="/api")

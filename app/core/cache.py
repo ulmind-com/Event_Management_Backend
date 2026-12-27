@@ -5,6 +5,7 @@ Designed for high-concurrency event platforms (4,000–5,000 concurrent attendee
 Ensures database read queries are deduplicated and served directly from memory in < 1ms.
 """
 
+import os
 import time
 import copy
 import asyncio
@@ -13,14 +14,31 @@ from typing import Any, Callable, Dict, Optional, Tuple, Coroutine
 
 logger = logging.getLogger("eventora.cache")
 
+_MAX_CACHE_ENTRIES = max(64, int(os.getenv("FASTCACHE_MAX_ENTRIES", "512")))
+
 
 class FastCache:
     """
-    Thread-safe, non-blocking in-memory TTL cache with SingleFlight lock deduplication.
+    Thread-safe, non-blocking, bounded in-memory TTL cache with SingleFlight lock deduplication.
+    Automatically prunes expired keys and evicts oldest entries so memory cannot leak on long-lived servers.
     """
     _store: Dict[str, Tuple[float, Any]] = {}
     _in_flight: Dict[str, asyncio.Future] = {}
     _lock = asyncio.Lock()
+
+    @classmethod
+    def _prune_if_needed(cls, now: float) -> None:
+        if len(cls._store) < _MAX_CACHE_ENTRIES:
+            return
+        expired = [k for k, (exp, _) in cls._store.items() if now > exp]
+        for k in expired:
+            cls._store.pop(k, None)
+        if len(cls._store) >= _MAX_CACHE_ENTRIES:
+            # Evict the soonest-to-expire 20% entries
+            drop_count = max(1, len(cls._store) // 5)
+            oldest = sorted(cls._store.items(), key=lambda kv: kv[1][0])[:drop_count]
+            for k, _ in oldest:
+                cls._store.pop(k, None)
 
     @classmethod
     def get(cls, key: str) -> Optional[Any]:
@@ -37,8 +55,11 @@ class FastCache:
 
     @classmethod
     def set(cls, key: str, value: Any, ttl: int = 30) -> None:
-        """Store item with TTL in seconds."""
-        cls._store[key] = (time.time() + ttl, copy.deepcopy(value))
+        """Store item with TTL in seconds (bounded)."""
+        now = time.time()
+        if key not in cls._store:
+            cls._prune_if_needed(now)
+        cls._store[key] = (now + ttl, copy.deepcopy(value))
 
     @classmethod
     def delete(cls, prefix: str) -> int:

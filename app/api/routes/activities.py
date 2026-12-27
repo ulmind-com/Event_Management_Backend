@@ -161,7 +161,7 @@ async def get_event_booked_seats(event_id: str, hold_token: Optional[str] = None
                 ]
             }
         ]
-    }).to_list(length=2000)
+    }, {"seats": 1, "selected_seats": 1}).to_list(length=2000)
 
     booked_seats = set()
     for b in bookings:
@@ -174,7 +174,7 @@ async def get_event_booked_seats(event_id: str, hold_token: Optional[str] = None
     tix = await issued_ticket_collection.find({
         "event_id": {"$in": ev_match},
         "status": {"$ne": "CANCELLED"}
-    }).to_list(length=2000)
+    }, {"seats": 1, "seat": 1, "seat_number": 1}).to_list(length=2000)
     for t in tix:
         s_list = t.get("seats") or []
         for s in s_list:

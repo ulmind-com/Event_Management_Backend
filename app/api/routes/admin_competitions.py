@@ -2480,7 +2480,14 @@ async def list_competition_submissions_admin(
     emails = list({(s.get("user_email") or "").strip().lower() for s in all_subs if s.get("user_email")})
     users_map: Dict[str, dict] = {}
     if emails:
-        usrs = await user_collection.find(ci_email_in_query(emails)).to_list(length=len(emails) * 2)
+        usrs = await user_collection.find(
+            ci_email_in_query(emails),
+            {
+                "email": 1, "full_name": 1, "name": 1, "phone_number": 1, "phone": 1,
+                "profile_photo": 1, "avatar": 1, "is_verified": 1, "is_id_verified": 1,
+                "is_govt_id_verified": 1, "verified_badge": 1, "verified_tick": 1, "kyc_status": 1,
+            },
+        ).to_list(length=len(emails) * 2)
         users_map = {(u.get("email") or "").strip().lower(): u for u in usrs}
 
     # Aggregate votes (scoped to selected_round if provided)
@@ -2492,7 +2499,10 @@ async def list_competition_submissions_admin(
                 CompetitionRoundService.build_round_filter(selected_round),
             ]
         }
-    all_votes = await audience_vote_collection.find(vote_q).to_list(length=20000)
+    all_votes = await audience_vote_collection.find(
+        vote_q,
+        {"participant_id": 1, "submission_id": 1, "voting_power": 1},
+    ).to_list(length=20000)
     sub_id_to_email = {str(s["_id"]): (s.get("user_email") or "").strip().lower() for s in all_subs}
     vote_power_by_email: Dict[str, int] = {}
     vote_count_by_email: Dict[str, int] = {}
@@ -2581,7 +2591,10 @@ async def list_competition_submissions_admin(
         })
 
     # Competition-wide summary counts (across all submissions in competition)
-    all_comp_subs = await competition_submission_collection.find({"competition_id": {"$in": comp_match}}).to_list(length=5000)
+    all_comp_subs = await competition_submission_collection.find(
+        {"competition_id": {"$in": comp_match}},
+        {"status": 1, "is_published_for_voting": 1, "media_deleted": 1},
+    ).to_list(length=5000)
     approved_cnt = sum(1 for x in all_comp_subs if str(x.get("status")).upper() == "APPROVED")
     submitted_cnt = sum(1 for x in all_comp_subs if str(x.get("status")).upper() == "SUBMITTED")
     rejected_cnt = sum(1 for x in all_comp_subs if str(x.get("status")).upper() == "REJECTED")

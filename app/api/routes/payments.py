@@ -408,11 +408,14 @@ async def verify_payment_mock(
 ):
     """
     Mock endpoint to simulate a payment gateway webhook or client-side verify.
-    Blocked in live production environments.
+    Strictly disabled unless ENABLE_MOCK_PAYMENTS=true in a non-production, non-live environment.
     """
+    import os
+    mock_enabled = os.getenv("ENABLE_MOCK_PAYMENTS", "false").lower() in ("true", "1", "yes")
     is_live_prod = (
-        settings.SENTRY_ENVIRONMENT.lower() == "production"
-        and (settings.RAZORPAY_KEY_ID or "").startswith("rzp_live_")
+        settings.SENTRY_ENVIRONMENT.lower() in ("production", "prod", "staging")
+        or (settings.RAZORPAY_KEY_ID or "").startswith("rzp_live_")
+        or not mock_enabled
     )
     if is_live_prod:
         raise HTTPException(

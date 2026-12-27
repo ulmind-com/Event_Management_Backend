@@ -471,7 +471,10 @@ async def get_public_competition_submissions(
         ]
     }
 
-    all_votes = await audience_vote_collection.find(vote_filter).to_list(length=20000)
+    all_votes = await audience_vote_collection.find(
+        vote_filter,
+        {"participant_id": 1, "submission_id": 1, "voting_power": 1},
+    ).to_list(length=20000)
     sub_id_to_email = {str(s["_id"]): (s.get("user_email") or "").strip().lower() for s in visible_subs}
     vote_power_by_email: Dict[str, int] = {}
     vote_count_by_email: Dict[str, int] = {}
@@ -486,7 +489,14 @@ async def get_public_competition_submissions(
     emails = list({(s.get("user_email") or "").strip().lower() for s in visible_subs if s.get("user_email")})
     users_map: Dict[str, dict] = {}
     if emails:
-        usrs = await user_collection.find(_ci_email_in_query(emails)).to_list(length=len(emails) * 2)
+        usrs = await user_collection.find(
+            _ci_email_in_query(emails),
+            {
+                "email": 1, "full_name": 1, "name": 1, "profile_photo": 1, "avatar": 1,
+                "is_verified": 1, "is_id_verified": 1, "is_govt_id_verified": 1,
+                "verified_badge": 1, "verified_tick": 1, "kyc_status": 1,
+            },
+        ).to_list(length=len(emails) * 2)
         users_map = {(u.get("email") or "").strip().lower(): u for u in usrs}
 
     entries: List[Dict[str, Any]] = []

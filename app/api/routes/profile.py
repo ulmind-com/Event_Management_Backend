@@ -208,14 +208,19 @@ async def get_my_dashboard(current_user: dict = Depends(get_current_user_allow_i
     
     # 1. Fetch Registrations (Events & Courses)
     events = await registration_collection.find({"email": email, "activity_type": "event"}).to_list(length=100)
+    ev_oids = [ObjectId(str(ev["activity_id"])) for ev in events if ev.get("activity_id") and ObjectId.is_valid(str(ev["activity_id"]))]
+    events_by_id = {}
+    if ev_oids:
+        e_docs = await event_collection.find(
+            {"_id": {"$in": list(set(ev_oids))}},
+            {"title": 1, "date": 1, "time": 1, "venue": 1, "image_url": 1, "categories": 1, "category": 1, "price": 1},
+        ).to_list(length=len(ev_oids))
+        events_by_id = {str(d["_id"]): d for d in e_docs}
     for ev in events:
         ev["is_confirmed"] = (ev.get("status") == "CONFIRMED" or ev.get("payment_status") in ("PAID", "NOT_REQUIRED"))
         act_id = ev.get("activity_id")
         if act_id:
-            try:
-                e_doc = await event_collection.find_one({"_id": ObjectId(str(act_id))})
-            except Exception:
-                e_doc = await event_collection.find_one({"_id": act_id})
+            e_doc = events_by_id.get(str(act_id))
             if e_doc:
                 ev["title"] = e_doc.get("title")
                 ev["activity_title"] = e_doc.get("title")
@@ -233,14 +238,19 @@ async def get_my_dashboard(current_user: dict = Depends(get_current_user_allow_i
 
     # Workshops are a kind of course on the backend, so surface both under my_courses.
     courses = await registration_collection.find({"email": email, "activity_type": {"$in": ["course", "workshop"]}}).to_list(length=100)
+    cr_oids = [ObjectId(str(cr["activity_id"])) for cr in courses if cr.get("activity_id") and ObjectId.is_valid(str(cr["activity_id"]))]
+    courses_by_id = {}
+    if cr_oids:
+        c_docs = await course_collection.find(
+            {"_id": {"$in": list(set(cr_oids))}},
+            {"title": 1, "category": 1, "price": 1},
+        ).to_list(length=len(cr_oids))
+        courses_by_id = {str(d["_id"]): d for d in c_docs}
     for cr in courses:
         cr["is_confirmed"] = (cr.get("status") == "CONFIRMED" or cr.get("payment_status") in ("PAID", "NOT_REQUIRED"))
         act_id = cr.get("activity_id")
         if act_id:
-            try:
-                c_doc = await course_collection.find_one({"_id": ObjectId(str(act_id))})
-            except Exception:
-                c_doc = await course_collection.find_one({"_id": act_id})
+            c_doc = courses_by_id.get(str(act_id))
             if c_doc:
                 cr["title"] = c_doc.get("title")
                 cr["activity_title"] = c_doc.get("title")

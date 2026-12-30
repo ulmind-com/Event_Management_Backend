@@ -694,31 +694,56 @@ async def get_my_bookings(
             }
         ]
     }).sort("booked_at", -1).skip(skip).limit(limit).to_list(length=limit)
+
+    # Batch-fetch events and issued tickets in 2 queries instead of 2*N sequential DB round-trips
+    ev_oids = [ObjectId(b["event_id"]) for b in bookings if b.get("event_id") and ObjectId.is_valid(b["event_id"])]
+    events_by_id: Dict[str, dict] = {}
+    if ev_oids:
+        ev_docs = await event_collection.find(
+            {"_id": {"$in": list(set(ev_oids))}},
+            {"title": 1, "date": 1, "time": 1, "venue": 1, "cover_image": 1, "categories": 1, "category": 1},
+        ).to_list(length=len(ev_oids))
+        events_by_id = {str(e["_id"]): e for e in ev_docs}
+
+    b_ids = [str(b["_id"]) for b in bookings]
+    b_refs = [b.get("booking_reference") for b in bookings if b.get("booking_reference")]
+    tix_by_bid: Dict[str, List[dict]] = {}
+    tix_by_ref: Dict[str, List[dict]] = {}
+    if b_ids or b_refs:
+        tix_or = []
+        if b_ids:
+            tix_or.append({"booking_id": {"$in": b_ids}})
+        if b_refs:
+            tix_or.append({"booking_ref": {"$in": b_refs}})
+        all_tix = await issued_ticket_collection.find({"$or": tix_or}).to_list(length=max(len(bookings) * 10, 50))
+        for t in all_tix:
+            if t.get("booking_id"):
+                tix_by_bid.setdefault(str(t["booking_id"]), []).append(t)
+            if t.get("booking_ref"):
+                tix_by_ref.setdefault(t["booking_ref"], []).append(t)
+
     for b in bookings:
         b["_id"] = str(b["_id"])
-        if b.get("event_id") and ObjectId.is_valid(b["event_id"]):
-            try:
-                ev = await event_collection.find_one({"_id": ObjectId(b["event_id"])})
-                if ev:
-                    b["event_title"] = ev.get("title")
-                    b["event_date"] = ev.get("date")
-                    b["event_time"] = ev.get("time")
-                    b["event_venue"] = ev.get("venue")
-                    b["event_cover"] = ev.get("cover_image")
-                    b["event_categories"] = ev.get("categories", [])
-                    if not b.get("category"):
-                        b["category"] = ev.get("category") or b.get("ticket_type") or "General"
-            except Exception:
-                pass
+        ev = events_by_id.get(str(b.get("event_id") or ""))
+        if ev:
+            b["event_title"] = ev.get("title")
+            b["event_date"] = ev.get("date")
+            b["event_time"] = ev.get("time")
+            b["event_venue"] = ev.get("venue")
+            b["event_cover"] = ev.get("cover_image")
+            b["event_categories"] = ev.get("categories", [])
+            if not b.get("category"):
+                b["category"] = ev.get("category") or b.get("ticket_type") or "General"
         if not b.get("category"):
             b["category"] = b.get("ticket_type") or "General"
         try:
-            tix = await issued_ticket_collection.find({
-                "$or": [
-                    {"booking_id": str(b["_id"])},
-                    {"booking_ref": b.get("booking_reference")}
-                ]
-            }).to_list(length=20)
+            seen_tids = set()
+            tix = []
+            for cand in (tix_by_bid.get(b["_id"], []) + tix_by_ref.get(b.get("booking_reference") or "", [])):
+                tid = str(cand.get("_id"))
+                if tid not in seen_tids:
+                    seen_tids.add(tid)
+                    tix.append(cand)
             all_used = False
             if tix:
                 all_used = all(bool(t.get("is_checked_in")) or (int(t.get("admitted_count", 0)) >= int(t.get("quantity", 1)) and int(t.get("admitted_count", 0)) > 0) or t.get("status") == "USED" for t in tix)
@@ -946,18 +971,35 @@ async def get_my_tickets(
             {"user_email": user_email.lower()}
         ]
     }).sort("issued_at", -1).skip(skip).limit(limit).to_list(length=limit)
+
+    # Batch-fetch associated bookings and events in 2 queries instead of 3*N sequential queries
+    b_oids = [ObjectId(t["booking_id"]) for t in tickets if t.get("booking_id") and ObjectId.is_valid(t["booking_id"])]
+    bookings_by_id: Dict[str, dict] = {}
+    if b_oids:
+        b_docs = await booking_collection.find(
+            {"_id": {"$in": list(set(b_oids))}},
+            {"is_checked_in": 1, "is_fully_used": 1, "ticket_status": 1, "total_amount": 1, "unit_price": 1, "booking_reference": 1, "payment_method": 1, "payment_status": 1, "seats": 1, "holder_names": 1},
+        ).to_list(length=len(b_oids))
+        bookings_by_id = {str(b["_id"]): b for b in b_docs}
+
+    ev_oids = [ObjectId(t["event_id"]) for t in tickets if t.get("event_id") and ObjectId.is_valid(t["event_id"])]
+    events_by_id: Dict[str, dict] = {}
+    if ev_oids:
+        ev_docs = await event_collection.find(
+            {"_id": {"$in": list(set(ev_oids))}},
+            {"title": 1, "date": 1, "time": 1, "venue": 1, "card_image_url": 1, "image_url": 1, "banner_url": 1, "banner_image_url": 1, "cover_image": 1, "base_price": 1, "categories": 1, "category": 1},
+        ).to_list(length=len(ev_oids))
+        events_by_id = {str(e["_id"]): e for e in ev_docs}
+
     for t in tickets:
         t["_id"] = str(t["_id"])
-        
+        b_check = bookings_by_id.get(str(t.get("booking_id") or ""))
+
         # Check associated booking if ticket is not yet marked checked in
-        if not t.get("is_checked_in") and t.get("booking_id"):
-            try:
-                b_check = await booking_collection.find_one({"_id": ObjectId(t["booking_id"])})
-                if b_check and (b_check.get("is_checked_in") or b_check.get("is_fully_used") or b_check.get("ticket_status") == "USED"):
-                    t["is_checked_in"] = True
-                    t["status"] = "USED"
-            except Exception:
-                pass
+        if not t.get("is_checked_in") and b_check:
+            if b_check.get("is_checked_in") or b_check.get("is_fully_used") or b_check.get("ticket_status") == "USED":
+                t["is_checked_in"] = True
+                t["status"] = "USED"
 
         # Normalize quantity and admissions
         qty = int(t.get("quantity") or 1)
@@ -975,59 +1017,50 @@ async def get_my_tickets(
         t["status_display"] = "ALREADY_USED" if is_used else ("PARTIALLY_USED" if admitted > 0 else "ACTIVE")
         t["can_download"] = not is_used
 
-        if t.get("event_id"):
-            try:
-                e = await event_collection.find_one({"_id": ObjectId(t["event_id"])})
-                if e:
-                    t["event_title"] = e.get("title") or t.get("event_title")
-                    t["event_date"] = e.get("date") or t.get("event_date")
-                    t["event_time"] = e.get("time") or t.get("event_time")
-                    t["event_venue"] = e.get("venue") or t.get("event_venue")
-                    cover_img = (
-                        e.get("card_image_url")
-                        or e.get("image_url")
-                        or e.get("banner_url")
-                        or e.get("banner_image_url")
-                        or e.get("cover_image")
-                        or t.get("event_cover")
-                    )
-                    t["event_cover"] = cover_img
-                    t["event_image"] = cover_img
-                    t["base_price"] = e.get("base_price")
-                    t["categories"] = e.get("categories", [])
-                    if not t.get("category"):
-                        t["category"] = e.get("category") or t.get("ticket_type") or "General"
-            except Exception:
-                pass
+        e = events_by_id.get(str(t.get("event_id") or ""))
+        if e:
+            t["event_title"] = e.get("title") or t.get("event_title")
+            t["event_date"] = e.get("date") or t.get("event_date")
+            t["event_time"] = e.get("time") or t.get("event_time")
+            t["event_venue"] = e.get("venue") or t.get("event_venue")
+            cover_img = (
+                e.get("card_image_url")
+                or e.get("image_url")
+                or e.get("banner_url")
+                or e.get("banner_image_url")
+                or e.get("cover_image")
+                or t.get("event_cover")
+            )
+            t["event_cover"] = cover_img
+            t["event_image"] = cover_img
+            t["base_price"] = e.get("base_price")
+            t["categories"] = e.get("categories", [])
+            if not t.get("category"):
+                t["category"] = e.get("category") or t.get("ticket_type") or "General"
         if not t.get("category"):
             t["category"] = t.get("ticket_type") or "General"
-        if t.get("booking_id"):
-            try:
-                b = await booking_collection.find_one({"_id": ObjectId(t["booking_id"])})
-                if b:
-                    total_amt = b.get("total_amount")
-                    unit_amt = b.get("unit_price")
-                    if unit_amt is None and total_amt is not None and qty > 0:
-                        unit_amt = round(total_amt / qty, 2)
-                    t["unit_price"] = unit_amt
-                    t["total_amount"] = total_amt
-                    t["total_booking_amount"] = total_amt
-                    t["total_price"] = total_amt
-                    # When booking has multiple tickets (e.g. 5 tickets for ₹12,500), the pass price displays total amount ₹12,500
-                    t["price"] = total_amt if (total_amt is not None and qty > 1) else (unit_amt or total_amt or t.get("price"))
-                    t["booking_ref"] = b.get("booking_reference")
-                    t["payment_method"] = b.get("payment_method", t.get("payment_method", "ONLINE"))
-                    t["payment_status"] = b.get("payment_status", t.get("payment_status", "PENDING"))
-                    if not t.get("seats") and b.get("seats"):
-                        t["seats"] = b.get("seats")
-                    if not t.get("seat") and t.get("seats"):
-                        t["seat"] = ", ".join(t["seats"])
-                    if (not t.get("holder_names") or t.get("holder_names") == ["Attendee"]) and b.get("holder_names"):
-                        t["holder_names"] = b.get("holder_names")
-                        first_holder = t["holder_names"][0]
-                        t["holder_name"] = first_holder + (f" (+{qty - 1} Guests)" if qty > 1 else "")
-            except Exception:
-                pass
+        if b_check:
+            total_amt = b_check.get("total_amount")
+            unit_amt = b_check.get("unit_price")
+            if unit_amt is None and total_amt is not None and qty > 0:
+                unit_amt = round(total_amt / qty, 2)
+            t["unit_price"] = unit_amt
+            t["total_amount"] = total_amt
+            t["total_booking_amount"] = total_amt
+            t["total_price"] = total_amt
+            # When booking has multiple tickets (e.g. 5 tickets for ₹12,500), the pass price displays total amount ₹12,500
+            t["price"] = total_amt if (total_amt is not None and qty > 1) else (unit_amt or total_amt or t.get("price"))
+            t["booking_ref"] = b_check.get("booking_reference")
+            t["payment_method"] = b_check.get("payment_method", t.get("payment_method", "ONLINE"))
+            t["payment_status"] = b_check.get("payment_status", t.get("payment_status", "PENDING"))
+            if not t.get("seats") and b_check.get("seats"):
+                t["seats"] = b_check.get("seats")
+            if not t.get("seat") and t.get("seats"):
+                t["seat"] = ", ".join(t["seats"])
+            if (not t.get("holder_names") or t.get("holder_names") == ["Attendee"]) and b_check.get("holder_names"):
+                t["holder_names"] = b_check.get("holder_names")
+                first_holder = t["holder_names"][0]
+                t["holder_name"] = first_holder + (f" (+{qty - 1} Guests)" if qty > 1 else "")
     return tickets
 
 @router.get("/tickets/{ticket_ref}/qr")

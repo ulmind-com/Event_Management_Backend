@@ -99,12 +99,18 @@ class FastCache:
         # 1. Fast path: check cache
         cached = cls.get(key)
         if cached is not None:
+            if isinstance(cached, dict) and "__cached_404_detail__" in cached:
+                from fastapi import HTTPException
+                raise HTTPException(status_code=404, detail=cached["__cached_404_detail__"])
             return cached
 
         # 2. Check if a fetch is already in flight
         async with cls._lock:
             cached = cls.get(key)
             if cached is not None:
+                if isinstance(cached, dict) and "__cached_404_detail__" in cached:
+                    from fastapi import HTTPException
+                    raise HTTPException(status_code=404, detail=cached["__cached_404_detail__"])
                 return cached
 
             if key in cls._in_flight:
@@ -134,6 +140,10 @@ class FastCache:
             if not fut.done():
                 fut.set_result(val)
         except Exception as e:
+            # Negative-cache 404s briefly (60s) so deleted IDs don't hammer MongoDB
+            status_code = getattr(e, "status_code", None)
+            if status_code == 404:
+                cls.set(key, {"__cached_404_detail__": getattr(e, "detail", "Not found")}, ttl=min(ttl, 60))
             if not fut.done():
                 fut.set_exception(e)
             logger.warning(f"Cache fetch failed for {key}: {e}")

@@ -194,6 +194,9 @@ def _resolve_public_cache_policy(path: str) -> Optional[Tuple[str, float, float]
     if any(marker in path for marker in _LIVE_FAST_MARKERS):
         return ("public, max-age=3, s-maxage=5, stale-while-revalidate=10", 3.0, 10.0)
 
+    if any(marker in path for marker in ("/website-settings", "/important-links", "/banners", "/contact-info")):
+        return ("public, max-age=60, s-maxage=120, stale-while-revalidate=600", 60.0, 600.0)
+
     return ("public, max-age=15, s-maxage=30, stale-while-revalidate=60", 15.0, 60.0)
 
 
